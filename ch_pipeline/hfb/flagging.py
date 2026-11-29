@@ -3,6 +3,7 @@
 Tasks
 =====
 - :py:class:`RadiometerRFIFlagging`
+- :py:class:`RollingMedianRFIFlagging`
 - :py:class:`DirectionalRFIFlagging`
 - :py:class:`RFIMaskRegridderNearest`
 - :py:class:`RFIMaskReduceBeamNS`
@@ -13,6 +14,8 @@ Functions
 - :py:func:`sensitivity_metric`
 """
 
+import warnings
+
 import beam_model.formed as fm
 import numpy as np
 from caput import config, mpiarray
@@ -22,7 +25,7 @@ from draco.analysis.sidereal import _search_nearest
 from draco.core.containers import LocalizedRFIMask, RFIMask
 from scipy.spatial.distance import cdist
 
-from .containers import HFBDirectionalRFIMaskBitmap, HFBRFIMask
+from .containers import HFBDirectionalRFIMaskBitmap, HFBRFIMask, HFBRingMapRFIMaskStack
 
 
 class RadiometerRFIFlagging(tasklib.base.ContainerTask):
@@ -77,6 +80,106 @@ class RadiometerRFIFlagging(tasklib.base.ContainerTask):
         out.attrs["beam"] = stream._data["index_map"]["beam"][:]
 
         # Return output container
+        return out
+
+
+class RollingMedianRFIFlagging(tasklib.base.ContainerTask):
+    """Flag RFI from the deviation from a rolling median along CSD.
+
+    For every day i and every pixel (beam_ew, el, ra, freq), take the days j
+    with |csd_j - csd_i| <= window / 2, and only those with weight > 0.
+
+        med = median(hfb_j)
+        r_j = (hfb_j - med) * sqrt(w_j)
+        mad = median(|r_j|)
+        mask_i = |r_i| > threshold * mad
+
+    A pixel with fewer than `min_days` valid days in its window is not
+    flagged (no estimate). Days with weight = 0 are not flagged either: the
+    mask holds only the new RFI flags.
+
+    Attributes
+    ----------
+    window : float
+        Full width of the window, in CSD. Default 30.
+    threshold : float
+        Flag deviations larger than this many MADs. Default 6.
+    min_days : int
+        Minimum number of valid days in the window. Default 7.
+    """
+
+    window = config.Property(proptype=float, default=30.0)
+    threshold = config.Property(proptype=float, default=6.0)
+    min_days = config.Property(proptype=int, default=7)
+
+    def process(self, stream):
+        """Make the RFI mask.
+
+        Parameters
+        ----------
+        stream : containers.HFBHighResRingMapStack
+            Stack with axes (csd, beam_ew, el, ra, freq).
+
+        Returns
+        -------
+        out : containers.HFBRingMapRFIMaskStack
+            Mask with the same axes. True means RFI.
+        """
+        stream.redistribute("freq")
+        out = HFBRingMapRFIMaskStack(axes_from=stream, attrs_from=stream)
+        out.redistribute("freq")
+
+        # Names of the axes of the data
+        axes = list(stream.hfb.attrs["axis"])
+        # Position of the csd axis
+        icsd = axes.index("csd")
+        # Local parts of data, weight and mask, with csd moved to the front (views)
+        hfb, weight, mask = (
+            np.moveaxis(getattr(x, "local_array", x), icsd, 0)
+            for x in (stream.hfb[:], stream.weight[:], out.mask[:])
+        )
+        # s = sqrt(w) = 1 / sigma of each sample. NaN where there are no data
+        sd = np.sqrt(np.where(weight > 0, weight, np.nan)).astype(np.float32)
+        # Data with NaN where there are no data, so the medians ignore them
+        hfb = np.where(weight > 0, hfb, np.nan).astype(np.float32)
+        # CSD of each day of the stack
+        csd = np.asarray(stream.index_map["csd"], dtype=float)
+
+        for i in range(len(csd)):
+            # Skip days without any data (nothing to flag)
+            if not np.any(weight[i] > 0):
+                continue
+
+            # Days within half a window of day i (gaps in the data are not bridged)
+            sel = np.abs(csd - csd[i]) <= self.window / 2
+            hfb_window = hfb[sel]
+
+            # Pixels without any data in the window give NaN and a warning
+            with warnings.catch_warnings():
+                # Do not print the All-NaN slice warning
+                warnings.simplefilter("ignore", RuntimeWarning)
+
+                # Median over the days of the window, for every pixel
+                med = np.nanmedian(hfb_window, axis=0)
+                # Robust scatter of the deviations in units of each day's noise
+                mad = np.nanmedian(np.abs(hfb_window - med) * sd[sel], axis=0)
+
+            # Number of days with data in the window, for every pixel
+            nvalid = np.sum(np.isfinite(hfb_window), axis=0)
+            # Deviation of day i from the median, in units of its noise
+            dev = np.abs(hfb[i] - med) * sd[i]
+            # Flag where there are enough days and the deviation is too large
+            mask[i] = (
+                (nvalid >= self.min_days) & (mad > 0) & (dev > self.threshold * mad)
+            )
+
+        # Report the fraction of flagged samples on this rank
+        self.log.info(
+            f"Rolling median RFI mask: {mask.mean() * 100:.2f}% of samples flagged "
+            f"on this rank."
+        )
+
+        # Return the mask
         return out
 
 
