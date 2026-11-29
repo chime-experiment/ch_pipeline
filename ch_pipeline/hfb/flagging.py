@@ -145,33 +145,70 @@ class RollingMedianRFIFlagging(tasklib.base.ContainerTask):
         # CSD of each day of the stack
         csd = np.asarray(stream.index_map["csd"], dtype=float)
 
-        for i in range(len(csd)):
-            # Skip days without any data (nothing to flag)
-            if not np.any(weight[i] > 0):
-                continue
+        # Find the contiguous CSD ranges for each rolling window. The stack is
+        # ordered by CSD, so searchsorted preserves gaps without bridging them.
+        if self.window >= 0:
+            starts = np.searchsorted(csd, csd - self.window / 2, side="left")
+            stops = np.searchsorted(csd, csd + self.window / 2, side="right")
+        else:
+            starts = stops = np.zeros(len(csd), dtype=int)
 
-            # Days within half a window of day i (gaps in the data are not bridged)
-            sel = np.abs(csd - csd[i]) <= self.window / 2
-            hfb_window = hfb[sel]
+        hfb_flat = hfb.reshape(len(csd), -1)
+        sd_flat = sd.reshape(len(csd), -1)
+        n_pixels = hfb_flat.shape[1]
+        max_window = np.max(stops - starts, initial=0)
+        if max_window:
+            # Evaluate several overlapping windows together, while limiting
+            # temporary arrays to a bounded number of samples.
+            center_batch = min(32, len(csd))
+            max_batch_samples = 1_000_000
+            pixel_batch = max(1, max_batch_samples // (center_batch * max_window))
 
-            # Pixels without any data in the window give NaN and a warning
-            with warnings.catch_warnings():
-                # Do not print the All-NaN slice warning
-                warnings.simplefilter("ignore", RuntimeWarning)
+            for center_start in range(0, len(csd), center_batch):
+                center_stop = min(center_start + center_batch, len(csd))
+                center_indices = np.arange(center_start, center_stop)
+                width = np.max(stops[center_indices] - starts[center_indices])
+                window_indices = starts[center_indices, np.newaxis] + np.arange(width)
+                window_valid = window_indices < stops[center_indices, np.newaxis]
+                window_indices = np.minimum(window_indices, len(csd) - 1)
 
-                # Median over the days of the window, for every pixel
-                med = np.nanmedian(hfb_window, axis=0)
-                # Robust scatter of the deviations in units of each day's noise
-                mad = np.nanmedian(np.abs(hfb_window - med) * sd[sel], axis=0)
+                flags = np.zeros((len(center_indices), n_pixels), dtype=bool)
+                for pixel_start in range(0, n_pixels, pixel_batch):
+                    pixel_stop = min(pixel_start + pixel_batch, n_pixels)
+                    window_hfb = np.take(
+                        hfb_flat[:, pixel_start:pixel_stop], window_indices, axis=0
+                    )
+                    window_sd = np.take(
+                        sd_flat[:, pixel_start:pixel_stop], window_indices, axis=0
+                    )
+                    window_hfb[~window_valid] = np.nan
+                    window_sd[~window_valid] = np.nan
 
-            # Number of days with data in the window, for every pixel
-            nvalid = np.sum(np.isfinite(hfb_window), axis=0)
-            # Deviation of day i from the median, in units of its noise
-            dev = np.abs(hfb[i] - med) * sd[i]
-            # Flag where there are enough days and the deviation is too large
-            mask[i] = (
-                (nvalid >= self.min_days) & (mad > 0) & (dev > self.threshold * mad)
-            )
+                    # Pixels without any data in the window give NaN and a warning.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        med = np.nanmedian(window_hfb, axis=1)
+                        mad = np.nanmedian(
+                            np.abs(window_hfb - med[:, np.newaxis, :]) * window_sd,
+                            axis=1,
+                        )
+
+                    nvalid = np.sum(np.isfinite(window_hfb), axis=1)
+                    dev = (
+                        np.abs(hfb_flat[center_indices, pixel_start:pixel_stop] - med)
+                        * sd_flat[center_indices, pixel_start:pixel_stop]
+                    )
+                    flags[:, pixel_start:pixel_stop] = (
+                        (nvalid >= self.min_days)
+                        & (mad > 0)
+                        & (dev > self.threshold * mad)
+                    )
+
+                mask[center_start:center_stop] = flags.reshape(
+                    (len(center_indices),) + mask.shape[1:]
+                )
+        else:
+            mask[:] = False
 
         # Report the fraction of flagged samples on this rank
         self.log.info(
