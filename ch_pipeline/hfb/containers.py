@@ -710,6 +710,10 @@ class HFBRingMapRFIMaskStack(FreqContainer, SiderealContainer):
             "initialise": True,
             "distributed": True,
             "distributed_axis": "csd",
+            "compression": COMPRESSION,
+            "compression_opts": COMPRESSION_OPTS,
+            "chunks": (20, 3, 5, 2000, 1664),
+            "truncate": True,
         }
     }
 
