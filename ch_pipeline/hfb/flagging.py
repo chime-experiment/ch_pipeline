@@ -205,7 +205,7 @@ class RollingMedianRFIFlagging(tasklib.base.ContainerTask):
                     )
 
                 mask[center_start:center_stop] = flags.reshape(
-                    (len(center_indices),) + mask.shape[1:]
+                    (len(center_indices), *mask.shape[1:])
                 )
         else:
             mask[:] = False
