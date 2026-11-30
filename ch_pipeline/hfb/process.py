@@ -41,33 +41,37 @@ class Average(tasklib.base.ContainerTask):
     """Take average of HFB data over any axis.
 
     Used for making sub-frequency band shape template and general time averaging,
-    and for taking the average of HFB data over beam axis.
+    for taking the average of HFB data over beam axis, and for averaging all the
+    days of an absorber stack.
 
     Attributes
     ----------
     axis: str (default: "time")
         Axis over which to take average.
-        Options are `freq`, `subfreq`, `beam`, and `time`.
+        Options are `freq`, `subfreq`, `beam`, `beam_ew`, `time` and `csd`.
     weighting: str (default: "inverse_variance")
         The weighting to use in the stack.
         Either `uniform` or `inverse_variance`.
     """
 
-    axis = config.enum(["freq", "subfreq", "beam", "beam_ew", "time"], default="time")
+    axis = config.enum(
+        ["freq", "subfreq", "beam", "beam_ew", "time", "csd"], default="time"
+    )
     weighting = config.enum(["uniform", "inverse_variance"], default="inverse_variance")
 
     def process(self, stream):
-        """Take average over time axis.
+        """Take average over the chosen axis.
 
         Parameters
         ----------
-        stream : HFBData, HFBHighResData
+        stream : HFBData, HFBHighResData, HFBHighResTimeAverage,
+                 HFBHighResRingMap, or HFBHighResRingMapStack
             Container with HFB data and weights.
 
         Returns
         -------
-        out : HFBTimeAverage, HFBHighResTimeAverage
-            Average of stream over time axis.
+        out : container
+            Average of stream over the chosen axis.
         """
         contmap = {
             "freq": {},
@@ -77,10 +81,15 @@ class Average(tasklib.base.ContainerTask):
             },
             "beam_ew": {
                 containers.HFBHighResRingMap: containers.HFBHighResBeamAvgRingMap,
+                containers.HFBHighResRingMapStack: containers.HFBHighResBeamAvgRingMapStack,
             },
             "time": {
                 containers.HFBData: containers.HFBTimeAverage,
                 containers.HFBHighResData: containers.HFBHighResTimeAverage,
+            },
+            "csd": {
+                containers.HFBHighResRingMapStack: containers.HFBHighResRingMap,
+                containers.HFBHighResBeamAvgRingMapStack: containers.HFBHighResBeamAvgRingMap,
             },
         }
 
@@ -89,6 +98,13 @@ class Average(tasklib.base.ContainerTask):
             raise NotImplementedError(
                 f"Averaging {stream.__class__} over {self.axis} is not implemented."
             )
+
+        # For ringmaps and stacks, distribute over freq, so that the averaged
+        # axis (csd or beam_ew) is complete on every rank, and the input and
+        # output containers are distributed the same way
+        redistribute = self.axis in ("csd", "beam_ew")
+        if redistribute:
+            stream.redistribute("freq")
 
         # Find index of axis over which to average
         axis_index = stream._dataset_spec["hfb"]["axes"].index(self.axis)
@@ -103,7 +119,7 @@ class Average(tasklib.base.ContainerTask):
             binary_weight = np.zeros(weight.shape)
             binary_weight[weight != 0] = 1
 
-            # Number of samples with non-zero weight in each time bin
+            # Number of samples with non-zero weight in each bin
             nsamples = np.sum(binary_weight, axis=axis_index)
 
             # For uniform weighting, the variance of averaged data is
@@ -136,6 +152,8 @@ class Average(tasklib.base.ContainerTask):
 
         # Create container to hold output
         out = out_cont_type(axes_from=stream, attrs_from=stream)
+        if redistribute:
+            out.redistribute("freq")
 
         # Save data and weights to output container
         out.hfb[:] = avg_data
@@ -143,6 +161,11 @@ class Average(tasklib.base.ContainerTask):
 
         # Add index map of axis that was averaged over to attributes
         out.attrs[self.axis] = stream._data["index_map"][self.axis][:]
+
+        # For a stack of days, also record them as the LSDs of the average, so
+        # that HFBDopplerShift knows when the data were taken
+        if self.axis == "csd":
+            out.attrs["lsd"] = np.asarray(stream.index_map["csd"]).astype(float)
 
         return out
 
@@ -836,16 +859,24 @@ class AlignEWBeams(tasklib.base.ContainerTask):
 
         Parameters
         ----------
-        stream : containers.HFBHighResRingMap
-            HFB ringmap container to align.
+        stream : containers.HFBHighResRingMap or containers.HFBHighResRingMapStack
+            HFB ringmap container, or stack of ringmap cutouts, to align.
 
         Returns
         -------
-        out : containers.HFBHighResRingMap
-            HFB ringmap container with EW beams aligned in RA.
+        out : same as stream
+            Container with EW beams aligned in RA.
         """
-        data = stream.hfb[:]
-        weight = stream.weight[:]
+        # Redistribute along freq, so that all beams are on each rank
+        stream.redistribute("freq")
+
+        # Positions of the beam_ew, el and ra axes in the data and weight, which
+        # are moved to the front (e.g. there can be a csd axis or not)
+        axes = ("beam_ew", "el", "ra")
+        iax_data = [list(stream.hfb.attrs["axis"]).index(a) for a in axes]
+        iax_weight = [list(stream.weight.attrs["axis"]).index(a) for a in axes]
+        data = np.moveaxis(stream.hfb[:].local_array, iax_data, [0, 1, 2])
+        weight = np.moveaxis(stream.weight[:].local_array, iax_weight, [0, 1, 2])
 
         # Find CHIME/FRB XY coordinates of beams
         x_beam_list = self.ew_beam_offset_deg[stream.beam_ew]
@@ -855,35 +886,47 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         x_beam_grid, y_beam_grid = np.meshgrid(x_beam_list, y_beam_list)
         ha_beam, _ = bmxy_to_hadec(x_beam_grid, y_beam_grid)
 
+        # Split the RA axis into parts with increasing RA, at 0/360 if it crosses
+        # it (as in cutouts). Parts with one sample are left with zero weight.
+        # TODO: Only data from the same CSD are used: samples that need data from
+        # outside the RA axis, or from the other side of 0/360, are set to zero.
+        # Joining with the neighbouring CSDs does not help for now, since each
+        # day is processed separately (e.g. the high-pass filter), so the two
+        # sides do not match.
+        ra = stream.ra
+        parts = np.split(np.arange(ra.size), np.flatnonzero(np.diff(ra) < 0) + 1)
+        parts = [p for p in parts if p.size > 1]
+
         # Initialize arrays to hold data and weights
         data_aligned = np.zeros_like(data)
         weight_aligned = np.zeros_like(weight)
 
         for insb, nsb in enumerate(stream.beam_ns):
             for iewb, ewb in enumerate(stream.beam_ew):
-                # Compute actual RA of samples per beam
-                ra_true = stream.ra - ha_beam[insb, ewb]
+                for p in parts:
+                    # Compute actual RA of samples per beam
+                    ra_true = ra[p] - ha_beam[insb, iewb]
 
-                # Do alignment by evaluating the data and weight at the RAs
-                # given by the `ra` axis of the container. Do this using linear
-                # interpolation with cyclic wrapping in RA, taking into account
-                # uncertainties and flagged data.
-                (
-                    data_aligned[iewb, insb, :, :],
-                    weight_aligned[iewb, insb, :, :],
-                ) = interpolation_linear(
-                    x=ra_true,
-                    y=data[iewb, insb, :, :],
-                    w=weight[iewb, insb, :, :],
-                    xeval=stream.ra,
-                    mode="wrap",
-                    xperiod=360.0,
-                )
+                    # Do alignment by evaluating the data and weight at the RAs
+                    # given by the `ra` axis of the container. Do this using
+                    # linear interpolation, taking into account uncertainties
+                    # and flagged data.
+                    (
+                        data_aligned[iewb, insb, p],
+                        weight_aligned[iewb, insb, p],
+                    ) = interpolation_linear(
+                        x=ra_true,
+                        y=data[iewb, insb, p],
+                        w=weight[iewb, insb, p],
+                        xeval=ra[p],
+                        mode="zero",
+                    )
 
-        # Create output container; add data and weights
-        out = containers.HFBHighResRingMap(copy_from=stream)
-        out.data[:] = data_aligned
-        out.weight[:] = weight_aligned
+        # Create output container; add data and weights, moving the axes back
+        out = empty_like(stream)
+        out.redistribute("freq")
+        out.data[:] = np.moveaxis(data_aligned, [0, 1, 2], iax_data)
+        out.weight[:] = np.moveaxis(weight_aligned, [0, 1, 2], iax_weight)
 
         return out
 
