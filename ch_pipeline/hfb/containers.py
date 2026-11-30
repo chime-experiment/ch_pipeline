@@ -17,6 +17,7 @@ Containers
 - :py:class:`HFBHighResRingMap`
 - :py:class:`HFBHighResRingMapStack`
 - :py:class:`HFBHighResBeamAvgRingMap`
+- :py:class:`HFBHighResBeamAvgRingMapStack`
 - :py:class:`HFBSearchResult`
 - :py:class:`HFBRFIMask`
 - :py:class:`HFBDirectionalRFIMaskBitmap`
@@ -626,6 +627,59 @@ class HFBHighResBeamAvgRingMap(HFBRingMapBase, HFBHighResContainer):
             "distributed_axis": "el",
         },
     }
+
+
+class HFBHighResBeamAvgRingMapStack(HFBHighResBeamAvgRingMap):
+    """Container for EW-beam-averaged high-resolution ringmaps from multiple days.
+
+    With respect to HFBHighResBeamAvgRingMap, a 'csd' axis is added in front of
+    the other axes, so that EW-beam-averaged ringmaps from several sidereal days
+    (or groups of days) can be held in one container. The distributed axis is
+    'csd', as in HFBHighResRingMapStack.
+    """
+
+    _axes = ("csd",)
+
+    _dataset_spec: ClassVar = {
+        "hfb": {
+            "axes": ["csd", "el", "ra", "freq"],
+            "dtype": np.float32,
+            "initialise": True,
+            "distributed": True,
+            "distributed_axis": "csd",
+            "compression": COMPRESSION,
+            "compression_opts": COMPRESSION_OPTS,
+            "chunks": (20, 5, 2000, 1664),
+            "truncate": True,
+        },
+        "weight": {
+            "axes": ["csd", "el", "ra", "freq"],
+            "dtype": np.float32,
+            "initialise": True,
+            "distributed": True,
+            "distributed_axis": "csd",
+            "compression": COMPRESSION,
+            "compression_opts": COMPRESSION_OPTS,
+            "chunks": (20, 5, 2000, 1664),
+            "truncate": True,
+        },
+        "nsample": {
+            "axes": ["csd", "el", "ra", "freq"],
+            "dtype": np.uint16,
+            "initialise": False,
+            "distributed": True,
+            "distributed_axis": "csd",
+            "compression": COMPRESSION,
+            "compression_opts": COMPRESSION_OPTS,
+            "chunks": (20, 5, 2000, 1664),
+            "truncate": True,
+        },
+    }
+
+    @property
+    def csd(self):
+        """The csd indices of the csd axis."""
+        return self.index_map["csd"]
 
 
 class HFBSearchResult(HFBRingMapBase, HFBHighResContainer):
