@@ -1062,26 +1062,38 @@ class CreateAbsorberStacks(base.ContainerTask):
     ):
         """Write one empty stack file, via a temp file so a crash leaves nothing.
 
+        The container is saved without datasets first, so that caput writes the
+        axes, attributes, history and class. The datasets are then added with
+        h5py and never written, so HDF5 leaves their chunks unallocated. They are
+        marked as distributed, as caput does when saving, so that the file can be
+        loaded distributed.
+
         'centre_freq' is the source's frequency, stored as a file attribute so
         the container's 'el_true' property can evaluate the beam positions there.
         """
         tmp_path = f"{path}.tmp.{os.getpid()}"
-        shape = (csd.size, beam_ew.size, el.size, ra.size, freq.size)
+
+        # Not distributed, since only rank 0 writes the stack files
+        stack = HFBHighResRingMapStack(
+            csd=csd,
+            beam_ew=beam_ew,
+            beam_ns=beam_ns,
+            el=el,
+            ra=ra,
+            freq=freq,
+            skip_datasets=True,
+            distributed=False,
+        )
+        stack.attrs["object_id"] = name
+        stack.attrs["centre_freq"] = float(centre_freq)
 
         try:
-            with h5py.File(tmp_path, "w") as fh:
-                imap = fh.create_group("index_map")
-                for axis, values in [
-                    ("csd", csd),
-                    ("beam_ew", beam_ew),
-                    ("beam_ns", beam_ns),
-                    ("el", el),
-                    ("ra", ra),
-                    ("freq", freq),
-                ]:
-                    imap.create_dataset(axis, data=values)
+            stack.save(tmp_path)
 
+            with h5py.File(tmp_path, "r+") as fh:
                 for dname, dspec in HFBHighResRingMapStack._dataset_spec.items():
+                    shape = tuple(len(stack.index_map[ax]) for ax in dspec["axes"])
+
                     chunks = dspec.get("chunks")
                     if chunks is not None:
                         # HDF5 rejects a chunk larger than the dataset.
@@ -1099,8 +1111,12 @@ class CreateAbsorberStacks(base.ContainerTask):
                     )
                     dset.attrs["axis"] = np.array(dspec["axes"], dtype="S")
 
-                fh.attrs["object_id"] = name
-                fh.attrs["centre_freq"] = float(centre_freq)
+                    # Mark as distributed, as caput does when saving
+                    if dspec.get("distributed", False):
+                        dset.attrs["__memh5_distributed_dset"] = True
+                        dset.attrs["__memh5_distributed_axis"] = dspec["axes"].index(
+                            dspec.get("distributed_axis", dspec["axes"][0])
+                        )
 
             os.replace(tmp_path, path)
         finally:
