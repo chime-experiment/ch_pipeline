@@ -152,6 +152,8 @@ class Average(tasklib.base.ContainerTask):
 
         # Create container to hold output
         out = out_cont_type(axes_from=stream, attrs_from=stream)
+        if "nsample" in stream.datasets and "nsample" not in out.datasets:
+            out.add_dataset("nsample")
         if redistribute:
             out.redistribute("freq")
 
@@ -159,7 +161,7 @@ class Average(tasklib.base.ContainerTask):
         out.hfb[:] = avg_data
         out.weight[:] = avg_weight
 
-        if "nsample" in stream.datasets and "nsample" in out.datasets:
+        if "nsample" in stream.datasets:
             out.nsample[:] = np.sum(stream.nsample[:], axis=axis_index)
 
         # Add index map of axis that was averaged over to attributes
@@ -884,6 +886,11 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         data = np.moveaxis(stream.hfb[:].local_array, iax_data, [0, 1, 2])
         weight = np.moveaxis(stream.weight[:].local_array, iax_weight, [0, 1, 2])
 
+        if "nsample" in stream.datasets:
+            iax_nsample = [list(stream.nsample.attrs["axis"]).index(a) for a in axes]
+            nsample = np.moveaxis(stream.nsample[:].local_array, iax_nsample, [0, 1, 2])
+            nsample_aligned = np.zeros_like(data, dtype=np.float32)
+
         # Find CHIME/FRB XY coordinates of beams
         x_beam_list = self.ew_beam_offset_deg[stream.beam_ew]
         y_beam_list = self.ns_reference_angles_deg[stream.beam_ns]
@@ -902,6 +909,9 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         ra = stream.ra
         parts = np.split(np.arange(ra.size), np.flatnonzero(np.diff(ra) < 0) + 1)
         parts = [p for p in parts if p.size > 1]
+        mode = (
+            "zero" if stream.__class__ is containers.HFBHighResRingMapStack else "wrap"
+        )
 
         # Initialize arrays to hold data and weights
         data_aligned = np.zeros_like(data)
@@ -925,14 +935,33 @@ class AlignEWBeams(tasklib.base.ContainerTask):
                         y=data[iewb, insb, p, ...],
                         w=weight[iewb, insb, p, ...],
                         xeval=ra[p],
-                        mode="zero",
+                        mode=mode,
+                        xperiod=360.0 if mode == "wrap" else None,
                     )
+                    if "nsample" in stream.datasets:
+                        nsample_aligned[iewb, insb, p, ...], _ = interpolation_linear(
+                            x=ra_true,
+                            y=nsample[iewb, insb, p, ...],
+                            w=weight[iewb, insb, p, ...],
+                            xeval=ra[p],
+                            mode=mode,
+                            xperiod=360.0 if mode == "wrap" else None,
+                        )
 
         # Create output container; add data and weights, moving the axes back
         out = empty_like(stream)
-        out.redistribute("freq")
+        if "nsample" in stream.datasets and "nsample" not in out.datasets:
+            out.add_dataset("nsample")
+        if stream.__class__ is containers.HFBHighResRingMap:
+            out.redistribute("freq")
         out.hfb[:] = np.moveaxis(data_aligned, [0, 1, 2], iax_data)
         out.weight[:] = np.moveaxis(weight_aligned, [0, 1, 2], iax_weight)
+        if "nsample" in stream.datasets:
+            out.nsample[:] = np.moveaxis(
+                np.rint(nsample_aligned).astype(out.nsample.dtype),
+                [0, 1, 2],
+                iax_nsample,
+            )
 
         return out
 
