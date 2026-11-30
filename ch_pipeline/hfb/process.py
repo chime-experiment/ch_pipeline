@@ -872,8 +872,9 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         out : same as stream
             Container with EW beams aligned in RA.
         """
-        # Redistribute along freq, so that all beams are on each rank
-        stream.redistribute("freq")
+        # Redistribute non-stack ringmaps along freq, so that all beams are on each rank
+        if stream.__class__ is containers.HFBHighResRingMap:
+            stream.redistribute("freq")
 
         # Positions of the beam_ew, el and ra axes in the data and weight, which
         # are moved to the front (e.g. there can be a csd axis or not)
@@ -917,12 +918,12 @@ class AlignEWBeams(tasklib.base.ContainerTask):
                     # linear interpolation, taking into account uncertainties
                     # and flagged data.
                     (
-                        data_aligned[iewb, insb, p],
-                        weight_aligned[iewb, insb, p],
+                        data_aligned[iewb, insb, p, ...],
+                        weight_aligned[iewb, insb, p, ...],
                     ) = interpolation_linear(
                         x=ra_true,
-                        y=data[iewb, insb, p],
-                        w=weight[iewb, insb, p],
+                        y=data[iewb, insb, p, ...],
+                        w=weight[iewb, insb, p, ...],
                         xeval=ra[p],
                         mode="zero",
                     )
