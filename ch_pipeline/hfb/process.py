@@ -159,13 +159,18 @@ class Average(tasklib.base.ContainerTask):
         out.hfb[:] = avg_data
         out.weight[:] = avg_weight
 
+        if "nsample" in stream.datasets and "nsample" in out.datasets:
+            out.nsample[:] = np.sum(stream.nsample[:], axis=axis_index)
+
         # Add index map of axis that was averaged over to attributes
         out.attrs[self.axis] = stream._data["index_map"][self.axis][:]
 
         # For a stack of days, also record them as the LSDs of the average, so
         # that HFBDopplerShift knows when the data were taken
         if self.axis == "csd":
-            out.attrs["lsd"] = np.asarray(stream.index_map["csd"]).astype(float)
+            out.attrs["lsd"] = (
+                np.asarray(stream.index_map["csd"]).astype(float).tolist()
+            )
 
         return out
 
@@ -925,7 +930,7 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         # Create output container; add data and weights, moving the axes back
         out = empty_like(stream)
         out.redistribute("freq")
-        out.data[:] = np.moveaxis(data_aligned, [0, 1, 2], iax_data)
+        out.hfb[:] = np.moveaxis(data_aligned, [0, 1, 2], iax_data)
         out.weight[:] = np.moveaxis(weight_aligned, [0, 1, 2], iax_weight)
 
         return out

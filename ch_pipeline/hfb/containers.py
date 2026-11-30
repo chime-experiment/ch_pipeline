@@ -663,6 +663,17 @@ class HFBHighResBeamAvgRingMapStack(HFBHighResBeamAvgRingMap):
             "chunks": (20, 5, 2000, 1664),
             "truncate": True,
         },
+        "nsample": {
+            "axes": ["csd", "el", "ra", "freq"],
+            "dtype": np.uint16,
+            "initialise": False,
+            "distributed": True,
+            "distributed_axis": "csd",
+            "compression": COMPRESSION,
+            "compression_opts": COMPRESSION_OPTS,
+            "chunks": (20, 5, 2000, 1664),
+            "truncate": True,
+        },
     }
 
     @property
