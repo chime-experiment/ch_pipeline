@@ -428,9 +428,10 @@ class SelectDays(tasklib.base.ContainerTask):
         )
         out.redistribute("freq")
 
-        # Copy over the selected days
-        out.hfb[:] = data[keep]
-        out.weight[:] = weight[keep]
+        # Copy every dataset
+        copy_datasets_filter(
+            stream, out, selection={"csd": np.flatnonzero(keep).tolist()}
+        )
 
         return out
 
