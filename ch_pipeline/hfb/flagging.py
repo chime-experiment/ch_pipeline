@@ -14,12 +14,11 @@ Functions
 - :py:func:`sensitivity_metric`
 """
 
-import warnings
-
 import beam_model.formed as fm
 import numpy as np
 from caput import config, mpiarray
 from caput.algorithms import invert_no_zero
+from caput.algorithms.median import moving_weighted_median
 from caput.pipeline import tasklib
 from draco.analysis.sidereal import _search_nearest
 from draco.core.containers import LocalizedRFIMask, RFIMask
@@ -94,6 +93,9 @@ class RollingMedianRFIFlagging(tasklib.base.ContainerTask):
         mad = median(|r_j|)
         mask_i = |r_i| > threshold * mad
 
+    so the deviations are in units of each day's noise, and both positive and
+    negative deviations are flagged (a two-sided test).
+
     A pixel with fewer than `min_days` valid days in its window is not
     flagged (no estimate). Days with weight = 0 are not flagged either: the
     mask holds only the new RFI flags.
@@ -129,86 +131,56 @@ class RollingMedianRFIFlagging(tasklib.base.ContainerTask):
         out = HFBRingMapRFIMaskStack(axes_from=stream, attrs_from=stream)
         out.redistribute("freq")
 
-        # Names of the axes of the data
-        axes = list(stream.hfb.attrs["axis"])
-        # Position of the csd axis
-        icsd = axes.index("csd")
-        # Local parts of data, weight and mask, with csd moved to the front (views)
+        # Local data, weight and mask, all with the axes in the order of
+        # the data, but csd last
+        order = [a for a in stream.hfb.attrs["axis"] if a != "csd"] + ["csd"]
         hfb, weight, mask = (
-            np.moveaxis(getattr(x, "local_array", x), icsd, 0)
-            for x in (stream.hfb[:], stream.weight[:], out.mask[:])
+            np.transpose(
+                getattr(x[:], "local_array", x[:]),
+                [list(x.attrs["axis"]).index(a) for a in order],
+            )
+            for x in (stream.hfb, stream.weight, out.mask)
         )
-        # s = sqrt(w) = 1 / sigma of each sample. NaN where there are no data
-        sd = np.sqrt(np.where(weight > 0, weight, np.nan)).astype(np.float32)
-        # Data with NaN where there are no data, so the medians ignore them
-        hfb = np.where(weight > 0, hfb, np.nan).astype(np.float32)
-        # CSD of each day of the stack
-        csd = np.asarray(stream.index_map["csd"], dtype=float)
 
-        # Find the contiguous CSD ranges for each rolling window. The stack is
-        # ordered by CSD, so searchsorted preserves gaps without bridging them.
-        if self.window >= 0:
-            starts = np.searchsorted(csd, csd - self.window / 2, side="left")
-            stops = np.searchsorted(csd, csd + self.window / 2, side="right")
-        else:
-            starts = stops = np.zeros(len(csd), dtype=int)
+        # Position of each day of the stack on a grid of consecutive days
+        csd = np.asarray(stream.index_map["csd"]).astype(int)
+        igrid = csd - csd.min()
+        ngrid = igrid.max() + 1
 
-        hfb_flat = hfb.reshape(len(csd), -1)
-        sd_flat = sd.reshape(len(csd), -1)
-        n_pixels = hfb_flat.shape[1]
-        max_window = np.max(stops - starts, initial=0)
-        if max_window:
-            # Evaluate several overlapping windows together, while limiting
-            # temporary arrays to a bounded number of samples.
-            center_batch = min(32, len(csd))
-            max_batch_samples = 1_000_000
-            pixel_batch = max(1, max_batch_samples // (center_batch * max_window))
+        # Window in days, and the first and last + 1 day of the window around
+        # each day of the grid (cut at the ends)
+        half = max(int(self.window // 2), 0)
+        size = (1, 2 * half + 1)
+        lo = np.clip(np.arange(ngrid) - half, 0, ngrid)
+        hi = np.clip(np.arange(ngrid) + half + 1, 0, ngrid)
 
-            for center_start in range(0, len(csd), center_batch):
-                center_stop = min(center_start + center_batch, len(csd))
-                center_indices = np.arange(center_start, center_stop)
-                width = np.max(stops[center_indices] - starts[center_indices])
-                window_indices = starts[center_indices, np.newaxis] + np.arange(width)
-                window_valid = window_indices < stops[center_indices, np.newaxis]
-                window_indices = np.minimum(window_indices, len(csd) - 1)
+        # One block of (freq, csd) at a time, e.g. for each beam_ew, el and ra
+        for k in np.ndindex(hfb.shape[:-2]):
+            # Copy the block onto the grid of days. Missing days have no data.
+            w = np.zeros((hfb.shape[-2], ngrid))
+            w[:, igrid] = weight[k]
+            valid = w > 0
+            d = np.zeros_like(w)
+            d[:, igrid] = hfb[k]
+            d[~valid] = 0.0
 
-                flags = np.zeros((len(center_indices), n_pixels), dtype=bool)
-                for pixel_start in range(0, n_pixels, pixel_batch):
-                    pixel_stop = min(pixel_start + pixel_batch, n_pixels)
-                    window_hfb = np.take(
-                        hfb_flat[:, pixel_start:pixel_stop], window_indices, axis=0
-                    )
-                    window_sd = np.take(
-                        sd_flat[:, pixel_start:pixel_stop], window_indices, axis=0
-                    )
-                    window_hfb[~window_valid] = np.nan
-                    window_sd[~window_valid] = np.nan
+            # Rolling median, and deviations from it in units of the noise
+            med = moving_weighted_median(d, valid.astype(np.float64), size=size)
+            r = np.abs(d - med) * np.sqrt(w)
+            mad = moving_weighted_median(r, valid.astype(np.float64), size=size)
 
-                    # Pixels without any data in the window give NaN and a warning.
-                    with warnings.catch_warnings():
-                        warnings.simplefilter("ignore", RuntimeWarning)
-                        med = np.nanmedian(window_hfb, axis=1)
-                        mad = np.nanmedian(
-                            np.abs(window_hfb - med[:, np.newaxis, :]) * window_sd,
-                            axis=1,
-                        )
+            # Number of valid days in the window around each day
+            ncum = np.cumsum(valid, axis=-1)
+            ncum = np.concatenate([np.zeros_like(ncum[:, :1]), ncum], axis=-1)
+            nvalid = ncum[:, hi] - ncum[:, lo]
 
-                    nvalid = np.sum(np.isfinite(window_hfb), axis=1)
-                    dev = (
-                        np.abs(hfb_flat[center_indices, pixel_start:pixel_stop] - med)
-                        * sd_flat[center_indices, pixel_start:pixel_stop]
-                    )
-                    flags[:, pixel_start:pixel_stop] = (
-                        (nvalid >= self.min_days)
-                        & (mad > 0)
-                        & (dev > self.threshold * mad)
-                    )
-
-                mask[center_start:center_stop] = flags.reshape(
-                    (len(center_indices), *mask.shape[1:])
-                )
-        else:
-            mask[:] = False
+            flags = (
+                valid
+                & (nvalid >= self.min_days)
+                & (mad > 0)
+                & (r > self.threshold * mad)
+            )
+            mask[k] = flags[:, igrid]
 
         # Report the fraction of flagged samples on this rank
         self.log.info(
