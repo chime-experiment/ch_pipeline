@@ -2,6 +2,9 @@
 
 Functions
 =========
+- :py:func:source_position`
+- :py:func:source_beam_offset`
+- :py:func:source_sensitivity`
 - :py:func:`ra_window_pixels`
 - :py:func:`interpolation_linear`
 - :py:func:`ensure_list`
@@ -9,7 +12,123 @@ Functions
 
 import numpy as np
 from ch_ephem.coord import bmxy_to_hadec
+from ch_util.hfbcat import HFBCatalog
 from draco.util import tools
+
+
+def source_position(
+    stream, catalog=None, source_name=None, source_ra=None, source_dec=None
+):
+    """RA and Dec of a source, in degrees.
+
+    If a catalog is given, the position is taken from it. Otherwise
+    `source_ra` and `source_dec` are used, and any of them that is not given
+    is taken from `ch_util.hfbcat.HFBCatalog`. The source is looked up by
+    `source_name`, or by the stream's 'object_id' or 'source_name' attribute.
+
+    Parameters
+    ----------
+    stream : containers.HFBContainer
+        Container whose attributes may name the source.
+    catalog : containers.HFBAbsorberCatalog, optional
+        Catalog of sources.
+    source_name : str, optional
+        Name of the source, overriding the attributes of `stream`.
+    source_ra, source_dec : float, optional
+        Position of the source in degrees.
+
+    Returns
+    -------
+    ra, dec : float
+        Position of the source in degrees.
+    """
+    # Name of the source: `source_name`, or the container's 'object_id' or
+    # 'source_name' attribute
+    name = source_name or stream.attrs.get("object_id", stream.attrs.get("source_name"))
+    name = None if name is None else str(name)
+
+    # 1. From the catalog, looked up by name
+    if catalog is not None:
+        ids = [str(n) for n in catalog.index_map["object_id"]]
+        if name not in ids:
+            raise KeyError(f"Source {name} is not in the catalog.")
+        i = ids.index(name)
+        return float(catalog["position"]["ra"][i]), float(catalog["position"]["dec"][i])
+
+    # 2. From source_ra and source_dec, and 3. any of them not given from
+    # HFBCatalog, by name
+    if source_ra is None or source_dec is None:
+        if name is None:
+            raise ValueError(
+                "No source given: pass a catalog, source_ra and source_dec, "
+                "or source_name."
+            )
+        if source_ra is None:
+            source_ra = HFBCatalog[name].ra
+        if source_dec is None:
+            source_dec = HFBCatalog[name].dec
+
+    return float(source_ra), float(source_dec)
+
+
+def source_beam_offset(beam_mdl, beam_number, posxy, freq):
+    """EW offset of a source from the centre of each beam, in EW half-widths.
+
+    Parameters
+    ----------
+    beam_mdl : beam_model.composite.FutureMostAccurateCompositeBeamModel
+        Beam model.
+    beam_number : array_like of int
+        Beams in the beam-model format: EW index * 1000 + NS index.
+    posxy : np.ndarray
+        Track of the source in beam-model xy coordinates (deg), shape (nsample, 2).
+    freq : array_like
+        Frequencies in MHz.
+
+    Returns
+    -------
+    offset : np.ndarray
+        Beam-model x of the source minus that of the beam centre, divided by
+        half the EW FWHM of the beam, shape (nsample, nbeam, nfreq).
+    """
+    # x (EW) of each beam centre and half its EW FWHM, shape (nbeam, nfreq)
+    x_beam = beam_mdl.get_beam_positions(beam_number, freq)[:, :, 0]
+    half_width = beam_mdl.get_beam_widths(beam_number, freq)[:, :, 0] / 2
+
+    # (x of the source - x of the beam centre) / half width, for every sample:
+    # (nsample, 1, 1) against (nbeam, nfreq) -> (nsample, nbeam, nfreq)
+    return (posxy[:, 0, np.newaxis, np.newaxis] - x_beam) / half_width
+
+
+def source_sensitivity(beam_mdl, beam_number, posxy, freq, main_lobe):
+    """Beam sensitivity toward a source, and its peak in the main lobe.
+
+    Parameters
+    ----------
+    beam_mdl : beam_model.composite.FutureMostAccurateCompositeBeamModel
+        Beam model.
+    beam_number : array_like of int
+        Beams in the beam-model format: EW index * 1000 + NS index.
+    posxy : np.ndarray
+        Track of the source in beam-model xy coordinates (deg), shape (nsample, 2).
+    freq : array_like
+        Frequencies in MHz.
+    main_lobe : np.ndarray of bool
+        Samples in the main lobe of each beam, shape (nsample, nbeam, nfreq).
+
+    Returns
+    -------
+    sens : np.ndarray
+        Sensitivity, shape (nsample, nbeam, nfreq).
+    peak : np.ndarray
+        Largest sensitivity in the main lobe, shape (nbeam, nfreq). Zero where
+        the track does not enter the main lobe.
+    """
+    sens = beam_mdl.get_sensitivity(beam_number, posxy, freq)
+
+    # Largest sensitivity over the samples in the main lobe (outside it, the
+    # product is 0)
+    return sens, np.max(sens * main_lobe, axis=0)
 
 
 def ra_window_pixels(dec, freq, dra_deg, ra_step, beam_mdl, latitude, ns_grid=None):

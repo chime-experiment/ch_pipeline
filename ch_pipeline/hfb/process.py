@@ -21,20 +21,28 @@ Tasks
 """
 
 import numpy as np
+from beam_model.composite import FutureMostAccurateCompositeBeamModel
 from caput import config, mpiarray
 from caput.algorithms import median
 from caput.containers import empty_like
 from caput.pipeline import tasklib
 from caput.util import mpitools
 from caput.util.pfb import DeconvolvePFB
-from ch_ephem.coord import bmxy_to_hadec
+from ch_ephem.coord import bmxy_to_hadec, hadec_to_bmxy
 from ch_util.hfbcat import HFBCatalog, get_doppler_shifted_freq
 from draco.util import tools
+from scipy.ndimage import correlate1d
 from skyfield.positionlib import Angle
 from skyfield.starlib import Star
 
 from . import containers
-from .util import ensure_list, interpolation_linear
+from .util import (
+    ensure_list,
+    interpolation_linear,
+    source_beam_offset,
+    source_position,
+    source_sensitivity,
+)
 
 
 class Average(tasklib.base.ContainerTask):
@@ -645,22 +653,92 @@ class OnOffDifference(tasklib.base.ContainerTask):
     """Computes on-off differencing.
 
     Used for flattening sub-frequency band shape by differencing on-source and
-    off-source data.
+    off-source data. The weighted mean of the off-source samples is subtracted.
+    How they are chosen is set by `mode`:
+
+    - 'pixel': for each RA sample, the samples at the distances (in RA samples)
+      in `off_pixels` on either side of it, or, if `off_pixels` is not given,
+      the `nsamples` samples on either side after skipping `offset` samples.
+    - 'degree': for each RA sample, the samples on either side whose angular
+      distance from it on the sky, at the Dec of the source, is between the two
+      values of `off_window_deg`. The width of the beams in RA grows as
+      1 / cos(Dec), so this keeps the same distance on the sky at any Dec.
+    - 'sens': the samples where the beam sensitivity toward the source is
+      below `off_source_sens_ceiling` times its peak in the main lobe (within
+      one EW half-width of the beam centre), the `nsamples` nearest to the beam
+      centre on either side.
 
     Attributes
     ----------
+    mode : str
+        How the off-source samples are chosen: 'pixel', 'degree' or 'sens'.
+        Default is 'pixel'.
     offset : int
         Number of samples on either side of the on-source sample to be ignored.
+        Used in the 'pixel' mode without `off_pixels`. Default is 5.
     nsamples : int
         Number of off-source samples on either side of the on-source sample to
-        be averaged.
+        be averaged. Used in the 'pixel' mode without `off_pixels` and in the
+        'sens' mode. Default is 5.
+    off_pixels : list of int, optional
+        Distances (in RA samples) of the off-source samples from each RA sample,
+        used on both sides, e.g. [6, 7, 8] for r +- 6, 7 and 8. Used in the
+        'pixel' mode instead of `offset` and `nsamples`.
+    off_window_deg : list of float
+        [inner, outer] angular distance on the sky (deg) of the off-source
+        samples from each RA sample, inner < distance <= outer, on both sides.
+        Required in the 'degree' mode.
+    wrap : bool
+        Whether off-source samples can come from across 0/360 (and, in the
+        'pixel' and 'degree' modes, from around the ends of the RA axis).
+        Default is False.
+    off_source_sens_ceiling : float
+        Fraction of the main-lobe peak sensitivity below which samples are
+        off-source. Used in the 'sens' mode. Default is 0.01.
+    source_name : str, optional
+        Name of the source. If not given, the 'object_id' or 'source_name'
+        attribute of the stream is used.
+    source_ra, source_dec : float, optional
+        Position of the source in degrees, used if no catalog is given.
     """
 
+    mode = config.enum(["pixel", "degree", "sens"], default="pixel")
     offset = config.Property(proptype=int, default=5)
     nsamples = config.Property(proptype=int, default=5)
+    off_pixels = config.Property(proptype=list, default=None)
+    off_window_deg = config.Property(proptype=list, default=None)
+    wrap = config.Property(proptype=bool, default=False)
+    off_source_sens_ceiling = config.Property(proptype=float, default=0.01)
+    source_name = config.Property(proptype=str, default=None)
+    source_ra = config.Property(proptype=float, default=None)
+    source_dec = config.Property(proptype=float, default=None)
+
+    _catalog = None
+    _beam_mdl = None
+
+    def setup(self, catalog=None):
+        """Take the catalog of sources, if given.
+
+        Parameters
+        ----------
+        catalog : containers.HFBAbsorberCatalog, optional
+            Catalog with the source positions. Used in the 'degree' and 'sens'
+            modes.
+        """
+        if self.mode == "degree" and (
+            self.off_window_deg is None or len(self.off_window_deg) != 2
+        ):
+            raise config.CaputConfigError(
+                "The 'degree' mode needs off_window_deg = [inner, outer] (deg)."
+            )
+        if catalog is not None:
+            catalog.validate()
+        self._catalog = catalog
+
+        self._beam_mdl = FutureMostAccurateCompositeBeamModel(interpolate_bad_freq=True)
 
     def process(self, stream):
-        """Takes the average of off-source data and subtract it from on-source data.
+        """Subtract the mean of the off-source data from the on-source data.
 
         Parameters
         ----------
@@ -673,6 +751,8 @@ class OnOffDifference(tasklib.base.ContainerTask):
         out : HFBHighResRingMap
             Container with HFB data and weights; the result of the on-off differencing.
         """
+        # The off-source samples are along ra, so every rank needs the whole ra
+        # axis. Distribute over el instead.
         stream.redistribute("el")
 
         # Load data and weights
@@ -680,39 +760,138 @@ class OnOffDifference(tasklib.base.ContainerTask):
         weight = stream.weight[:]
 
         # Change data and weights to numpy array, so that it can be reshaped
+        el0 = 0
         if isinstance(data, mpiarray.MPIArray):
+            el0 = data.local_offset[1]
             data = data.local_array
             weight = weight.local_array
 
         ra = stream.ra[:]
         nra = len(ra)
-        # Create a 1D kernel to select off-source data.
-        kernel = np.zeros_like(ra)
-        # Fill desired elements with one. nsample elements on either sides
-        left = np.arange(self.offset + 1, self.offset + self.nsamples + 1)
-        right = np.arange(nra - self.offset - self.nsamples, nra - self.offset)
-        kernel[left] = 1
-        kernel[right] = 1
-        # We want the weighted average of off-source data, which is
-        # sum(off-source data * weights) / sum(off-source weights)
 
-        # Take the weighted sum of off-source data (numerator of the
-        # weighted average). To do that, convolve the kernel above
-        # with the data
-        ker_fft = np.fft.fft(kernel)
-        dat_fft = np.fft.fft(data * weight, axis=2)
-        sum_data = np.fft.ifft(
-            dat_fft * ker_fft[np.newaxis, np.newaxis, :, np.newaxis], axis=2
-        ).real
+        if self.mode in ("pixel", "degree"):
+            # Distances k (in RA samples) of the off-source samples from each RA
+            # sample r, used on both sides: s = r - k and s = r + k
+            if self.mode == "degree":
+                # Angular distance on the sky between two RA samples k apart, at
+                # the Dec of the source: theta = 2 arcsin(cos(Dec) sin(k dra / 2)),
+                # with dra the RA step. Keep the k with inner < theta <= outer.
+                _, src_dec = source_position(
+                    stream,
+                    self._catalog,
+                    self.source_name,
+                    self.source_ra,
+                    self.source_dec,
+                )
+                dra = np.median(np.abs(np.diff(np.unwrap(ra, period=360.0))))
+                k = np.arange(1, nra)
+                theta = np.degrees(
+                    2
+                    * np.arcsin(
+                        np.cos(np.radians(src_dec)) * np.sin(np.radians(k * dra / 2))
+                    )
+                )
+                inner, outer = self.off_window_deg
+                dist = k[(theta > inner) & (theta <= outer)]
+            elif self.off_pixels is not None:
+                dist = np.asarray(self.off_pixels, dtype=int)
+            else:
+                dist = np.arange(self.offset + 1, self.offset + self.nsamples + 1)
 
-        # Then, convolve the kernel above with the weights to find the sum
-        # of off-source weights (denominator of the weighted average)
-        weight_fft = np.fft.fft(weight, axis=2)
+            dist = np.unique(np.abs(dist[dist != 0]))
+            if dist.size == 0:
+                raise ValueError("No off-source samples: the window is empty.")
 
-        # n is the sum of off-source weights over ra axis
-        sum_weight = np.fft.ifft(
-            weight_fft * ker_fft[np.newaxis, np.newaxis, :, np.newaxis], axis=2
-        ).real
+            # Kernel over the distances -K ... K: 1 at -k and +k for every k
+            kmax = dist.max()
+            kernel = np.zeros(2 * kmax + 1)
+            kernel[kmax + dist] = 1.0
+            kernel[kmax - dist] = 1.0
+
+            # Weighted mean of the off-source samples of every RA sample r,
+            #   off[r] = sum_k kernel[k] w[r + k] d[r + k] / sum_k kernel[k] w[r + k]
+            # The sums for all r at once are a correlation along ra. With wrap,
+            # the RA axis is circular. Without, it is split at 0/360 (if it
+            # crosses it), and samples beyond the ends of each part count as 0.
+            if self.wrap:
+                parts = [np.arange(nra)]
+            else:
+                parts = np.split(np.arange(nra), np.flatnonzero(np.diff(ra) < 0) + 1)
+
+            sum_data = np.zeros(data.shape)
+            sum_weight = np.zeros(data.shape)
+            for p in parts:
+                for out_sum, x in ((sum_data, data * weight), (sum_weight, weight)):
+                    out_sum[:, :, p] = correlate1d(
+                        x[:, :, p].astype(np.float64),
+                        kernel,
+                        axis=2,
+                        mode="wrap" if self.wrap else "constant",
+                    )
+
+        else:
+            # Position of the source (catalog first, see `util.source_position`),
+            # and its track in beam-model xy coordinates (deg) at every RA sample:
+            # hour angle ha = ra - ra_source (wrapped to -180 ... 180), at the
+            # source's Dec. Shape (ra, 2).
+            src_ra, src_dec = source_position(
+                stream, self._catalog, self.source_name, self.source_ra, self.source_dec
+            )
+            ha = (ra - src_ra + 180.0) % 360.0 - 180.0
+            posxy = np.stack(hadec_to_bmxy(ha, np.full_like(ha, src_dec)), axis=-1)
+
+            # Beams held by this rank in the beam-model format, EW * 1000 + NS,
+            # for every (beam_ew, el) pair, flattened to one axis of beams
+            beam_number = (
+                1000 * stream.beam_ew[:, np.newaxis]
+                + stream.beam_ns[np.newaxis, el0 : el0 + data.shape[1]]
+            ).ravel()
+
+            # For every (ra, beam, freq):
+            #   offset = (x_source - x_beam centre) / (EW FWHM / 2), signed, so
+            #            negative on one side of the beam centre, positive on the
+            #            other
+            #   sens   = beam sensitivity toward the source, and peak = its
+            #            largest value in the main lobe (|offset| < 1)
+            #   cand   = off-source candidates, sens < off_source_sens_ceiling * peak
+            offset = source_beam_offset(self._beam_mdl, beam_number, posxy, stream.freq)
+            sens, peak = source_sensitivity(
+                self._beam_mdl, beam_number, posxy, stream.freq, np.abs(offset) < 1
+            )
+            cand = sens < self.off_source_sens_ceiling * peak
+
+            shape = (nra, data.shape[0], data.shape[1], -1)
+            offset = offset.reshape(shape).transpose(1, 2, 0, 3)
+            cand = cand.reshape(shape).transpose(1, 2, 0, 3) & (weight > 0)
+
+            # Without wrap, drop the candidates on the other side of 0/360
+            if not self.wrap:
+                same_side = (ra - src_ra >= -180.0) & (ra - src_ra < 180.0)
+                cand &= same_side[np.newaxis, np.newaxis, :, np.newaxis]
+
+            # On each side of the beam centre (offset < 0 and offset > 0), keep
+            # the nsamples candidates nearest to it.
+            off_mask = np.zeros_like(cand)
+            for side in (offset < 0, offset > 0):
+                dist = np.where(cand & side, np.abs(offset), np.inf)
+                rank = np.argsort(np.argsort(dist, axis=2), axis=2)
+                off_mask |= (rank < self.nsamples) & np.isfinite(dist)
+
+            # Weighted sums of the off-source data and weights over ra,
+            #   sum_data = sum_s w[s] d[s],  sum_weight = sum_s w[s]  (s off-source)
+            # The off-source samples depend on the beam and freq but not on the
+            # RA sample, so the sums are the same for every RA sample.
+            sum_data = np.broadcast_to(
+                np.sum(data * weight * off_mask, axis=2, keepdims=True), data.shape
+            ).copy()
+            sum_weight = np.broadcast_to(
+                np.sum(weight * off_mask, axis=2, keepdims=True), data.shape
+            ).copy()
+
+            self.log.info(
+                f"{100 * np.mean(sum_weight[:, :, 0] == 0):.1f}% of (beam, el, freq) "
+                "have no off-source samples; their weights are set to zero."
+            )
 
         # If the weight is zero, ifft above returns very small, but non-zero
         # value for n. This number goes to the denominator of weighted mean
@@ -745,8 +924,11 @@ class OnOffDifference(tasklib.base.ContainerTask):
         var_diff = var + var_off
         var_diff[var == 0] = 0
 
-        # weight of on-off data
+        # Weight of on-off data.
         weight_diff = tools.invert_no_zero(var_diff)
+
+        # Without off-source samples there is no on-off estimate
+        weight_diff[sum_weight == 0] = 0
 
         # Create container to hold output
         out = containers.HFBHighResRingMap(axes_from=stream, attrs_from=stream)

@@ -16,14 +16,18 @@ from caput import config
 from caput.containers import copy_datasets_filter, empty_like
 from caput.memdata import MemDiskGroup
 from caput.pipeline import tasklib
-from ch_ephem.coord import bmxy_to_hadec
-from ch_util.hfbcat import HFBCatalog
+from ch_ephem.coord import bmxy_to_hadec, hadec_to_bmxy
 from draco.core.io import get_telescope
 from mpi4py import MPI
 
 from . import containers
 from .io import BeamSelectionMixin
-from .util import ra_window_pixels
+from .util import (
+    ra_window_pixels,
+    source_beam_offset,
+    source_position,
+    source_sensitivity,
+)
 
 
 class SelectBeam(BeamSelectionMixin, tasklib.base.ContainerTask):
@@ -259,7 +263,7 @@ class SelectTransit(tasklib.base.ContainerTask):
 
     1) The offset in RA of the time samples with respect to the nominal centre of
        the synthetic beam being considered. This results in a window of data that
-       is includes (in the case of on-source selection) or excluded (in the case
+       is included (in the case of on-source selection) or excluded (in the case
        of off-source selection). The size of the window is measured in units of
        the half-width of the synthetic beams in the EW direction, and set by the
        `on_source_include_window` and `off_source_exclude_window` attributes.
@@ -273,6 +277,12 @@ class SelectTransit(tasklib.base.ContainerTask):
        beam per se to calculate the threshold needed for data selection, selected
        data won't be in the main lobe.)
 
+    It works on any container with a time or ra axis, either a beam axis or
+    beam_ew and el axes, and a freq axis (with or without subfreq), e.g.
+    `HFBData`, `HFBHighResData`, `HFBRingMap`, `HFBHighResRingMap` and
+    `HFBHighResRingMapStack`. The axes are found by name, and the mask is the
+    same along any other axis (e.g. csd).
+
     Attributes
     ----------
     selection : str
@@ -282,7 +292,7 @@ class SelectTransit(tasklib.base.ContainerTask):
         Criteria used to decide which time samples are selected. Possible entries:
         'offset' (i.e., the RA offset of the source to the centre of the beam),
         'sensitivity' (i.e., the synthetic beam sensitivity).
-        Default is ['offset', 'sensitivity']
+        Default is ['offset']
     on_source_include_window : float
         Half-width of the window to include when selecting on-source data in units
         of the EW half-width of the synthetic beams (beam and frequency dependent).
@@ -296,7 +306,7 @@ class SelectTransit(tasklib.base.ContainerTask):
         of the EW half-width of the synthetic beams (beam and frequency dependent).
         A value of 10.0 excludes the first main sidelobe of the synthetic beams.
         A value of 18.0 excludes a further minor sidelobe, at the cost of requiring
-        larger chunks of data around transit, especially at lower frequecies.
+        larger chunks of data around transit, especially at lower frequencies.
         Default is 18.0
     off_source_sens_ceiling : float
         Fraction of maximum beam sensitivity below which samples are considered
@@ -314,10 +324,14 @@ class SelectTransit(tasklib.base.ContainerTask):
         `ch_util.hfbcat.HFBCatalog` (or in case the value given there needs to be
         overridden manually).
     time_offset : float
-        Time (is seconds) to add to the data times before comparison with the
+        Time (in seconds) to add to the data times before comparison with the
         beam model. This is a temporary hack, to be removed when the data times
         are fully understood.
         Default is 0.0
+    wrap : bool
+        For an ra axis: whether samples on the other side of 0/360 from the
+        source can be selected (they are from the other end of the sidereal day).
+        Default is False.
     """
 
     selection = config.enum(["on-source", "off-source"], default="on-source")
@@ -330,6 +344,7 @@ class SelectTransit(tasklib.base.ContainerTask):
     source_ra = config.Property(proptype=float, default=None)
     source_dec = config.Property(proptype=float, default=None)
     time_offset = config.Property(proptype=float, default=0.0)
+    wrap = config.Property(proptype=bool, default=False)
 
     def setup(self):
         """Check criteria attribute."""
@@ -344,161 +359,169 @@ class SelectTransit(tasklib.base.ContainerTask):
                     f"Available criteria are: {available_criteria}"
                 )
 
+        self._beam_mdl = FutureMostAccurateCompositeBeamModel(interpolate_bad_freq=True)
+
     def process(self, stream):
         """Find transit data for the given beams.
 
         Parameters
         ----------
-        stream : containers.HFBData
-            Container with HFB data and weights.
+        stream : containers.HFBData, containers.HFBHighResRingMap, etc.
+            Container with HFB data and weights, with a time or ra axis, beam
+            (or beam_ew and el) axes and a freq (and maybe subfreq) axis.
 
         Returns
         -------
-        out : containers.HFBData
-            Container with same HFB data, but weights adjusted to make selection.
+        out : same as stream
+            Copy of the container, with the weights of the samples that are not
+            selected set to zero.
         """
-        # On the first pass, obtain the source's coordinates from the HFB catalog,
-        # unless they are provided manually via the task's source_ra / source_dec
-        # attributes. To do this, get the source name from the container attributes,
-        # unless manually overridden via the task's source_name attribute.
-        if not self.source_ra or not self.source_dec:
-            if not self.source_name:
-                self.source_name = stream.attrs["source_name"]
-            hfb_cat = HFBCatalog[self.source_name]
-            if not self.source_ra:
-                self.source_ra = hfb_cat.ra
-            if not self.source_dec:
-                self.source_dec = hfb_cat.dec
+        # Names of the axes of the weights, and the ones used here: the samples
+        # along the source's track (time or ra), the beams (beam, or beam_ew and
+        # el) and the frequencies (freq, and subfreq if there is one)
+        axes = list(stream.weight.attrs["axis"])
+        samp = "time" if "time" in axes else "ra"
+        beam_axes = ["beam"] if "beam" in axes else ["beam_ew", "el"]
+        freq_axes = [a for a in ("freq", "subfreq") if a in axes]
+        if samp not in axes or not set(beam_axes) <= set(axes) or not freq_axes:
+            raise ValueError(
+                f"Need a time or ra axis, beam or beam_ew and el axes, and a freq "
+                f"axis; the weights have {axes}."
+            )
 
-        # Extract axes lengths
-        nfreq, nsubfreq, nbeam, ntime = stream.hfb.shape
+        # Local part of the weights. With MPI, each rank holds only a part of one
+        # axis: loc[name] is the part of each axis held by this rank.
+        weight = stream.weight[:]
+        wloc = getattr(weight, "local_array", weight)
+        start = getattr(weight, "local_offset", (0,) * wloc.ndim)
+        loc = {a: slice(start[i], start[i] + wloc.shape[i]) for i, a in enumerate(axes)}
+
+        # Position of the source.
+        src_ra, src_dec = source_position(
+            stream,
+            source_name=self.source_name,
+            source_ra=self.source_ra,
+            source_dec=self.source_dec,
+        )
 
         # Extract physical frequencies by combining CHIME frequency channels and
         # HFB subfrequencies into one vector
-        freq = stream._data["index_map"]["freq"]["centre"][:]
-        subfreq = stream._data["index_map"]["subfreq"]
-        phys_freq = (freq.reshape(nfreq, 1) + subfreq).flatten()
+        freq = stream.index_map["freq"]
+        freq = np.asarray(freq["centre"] if freq.dtype.names else freq)[loc["freq"]]
+        if "subfreq" in freq_axes:
+            subfreq = np.asarray(stream.index_map["subfreq"])[loc["subfreq"]]
+            freq = (freq[:, np.newaxis] + subfreq).ravel()
 
         # Extract beam indices, then change format for sensitivity calculations.
         # The beam_model package uses a format (referred to here as `beam_number`)
         # where the EW beam index is indicated by thousands, and the NS beam index
-        # by the remaining digits (a number ranging form 0 and 255). For example,
+        # by the remaining digits (a number ranging from 0 to 255). For example,
         # the indices [12, 268, 524, 780] will be changed to [12, 1012, 2012, 3012]
-        beam_index = stream._data["index_map"]["beam"][:]
-        dtype = beam_index.dtype
-        nbeam_ns = 256
-        beam_number = (
-            beam_index % nbeam_ns + 1000 * np.floor(beam_index / nbeam_ns)
-        ).astype(dtype)
+        if beam_axes == ["beam"]:
+            beam = np.asarray(stream.index_map["beam"])[loc["beam"]]
+            beam_number = 1000 * (beam // 256) + beam % 256
+        else:
+            # Every (beam_ew, el) pair, with the NS beam of each el
+            ew = np.asarray(stream.index_map["beam_ew"])[loc["beam_ew"]]
+            ns = np.asarray(stream.index_map["beam_ns"])[loc["el"]]
+            beam_number = (1000 * ew[:, np.newaxis] + ns[np.newaxis, :]).ravel()
 
-        # Extract time array. HACK: Possibly add offset to time.
-        time = stream.time[:] + self.time_offset
-
-        # Load beam model used for sensitivity calculations, for looking up beam
-        # positions and beam widths, and for finding source positions in beam-model
-        # xy-coordinates. Set `interpolate_bad_freq=True` to avoid issues at
-        # frequencies where the data-driven primary-beam model lacks data.
-        beam_mdl = FutureMostAccurateCompositeBeamModel(interpolate_bad_freq=True)
-
-        # Obtain the track of the source in beam-model xy-coordinates from its
-        # equatorial position and time. The array has shape (ntime, 2).
-        posxy_source = np.zeros((ntime, 2))
-        for itime, time_sample in enumerate(time):
-            posxy_source[itime, :] = beam_mdl.get_position_from_equatorial(
-                self.source_ra, self.source_dec, time_sample
+        if samp == "time":
+            # Extract time array. HACK: Possibly add offset to time.
+            posxy = np.array(
+                [
+                    self._beam_mdl.get_position_from_equatorial(src_ra, src_dec, t)
+                    for t in stream.time[:] + self.time_offset
+                ]
             )
+        else:
+            # From the hour angle ha = ra - ra_source (wrapped to -180 ... 180)
+            ra = np.asarray(stream.index_map["ra"])
+            ha = (ra - src_ra + 180.0) % 360.0 - 180.0
+            posxy = np.stack(hadec_to_bmxy(ha, np.full_like(ha, src_dec)), axis=-1)
 
-        # Calculate the centre positions of the synthetic beams and their widths
-        # (FWHM in the EW and NS directions) in beam-model xy-coordinates for all
-        # combinations of beam and frequency. The shape of both resulting arrays
-        # is (nbeam, nfreq, 2), with the final dimension giving x and y.
-        posxy_beams = beam_mdl.get_beam_positions(beam_number, phys_freq)
-        beam_width = beam_mdl.get_beam_widths(beam_number, phys_freq)
-
-        # Compute the offset between the source position and the centres of the
-        # synthetic beams in terms of beam model x coordinate. Make sure this
-        # array gets axes (time, beam, phys_freq).
-        x_offset = np.abs(
-            posxy_source[:, 0][:, np.newaxis, np.newaxis] - posxy_beams[:, :, 0]
-        )
-
-        # Create a boolean array that selects the main lobe of the synthetic beam.
-        # It is defined as time samples that are within `on-source-include-window`
-        # synthetic beam EW half-widths of the centre of the beam. The array has axes
-        # (time, beam, phys_freq).
-        main_lobe = x_offset < self.on_source_include_window * beam_width[:, :, 0] / 2
+        # |x_source - x_beam centre| / (EW FWHM / 2) for every (sample, beam,
+        # freq): how far the source is from the beam centre, in EW half-widths.
+        # The main lobe is where it is below `on_source_include_window`.
+        offset = np.abs(source_beam_offset(self._beam_mdl, beam_number, posxy, freq))
+        main_lobe = offset < self.on_source_include_window
 
         # Compute beam sensitivities only if necessary
         if "sensitivity" in self.criteria:
-            # Calculate the (composite) beam sesitivities for all combinations of
-            # source position (i.e., time), beam, and frequency, resulting in an
-            # array of size (ntime, nbeam, nfreq * nsubfreq).
-            sens = beam_mdl.get_sensitivity(beam_number, posxy_source, phys_freq)
-
-            # Find the maximum sensitivity within the main lobe of the beam.
-            # The resulting array has axes (beam, phys_freq)
-            sens_only_main_lobe = sens * main_lobe.astype(float)
-            max_sens = sens_only_main_lobe.max(axis=0)
+            # Calculate the (composite) beam sensitivities for all combinations of
+            # source position (i.e., time or RA sample), beam, and frequency,
+            # resulting in an array of shape (nsample, nbeam, nfreq).
+            sens, peak = source_sensitivity(
+                self._beam_mdl, beam_number, posxy, freq, main_lobe
+            )
 
         # Create a boolean mask that selects certain samples of the data:
         # True for selected samples, False for non-selected samples.
         # Initialize the array as all True, then set parts of it to False below
-        # based on choosen criteria
-        mask = np.full((ntime, nbeam, nfreq * nsubfreq), True)
-
+        # based on chosen criteria
+        mask = np.ones(offset.shape, dtype=bool)
         if self.selection == "on-source":
             # Make mask to select on-source data
 
             if "offset" in self.criteria:
-                # Ensure that on-source data corresponds to time samples where the
+                # Ensure that on-source data corresponds to samples where the
                 # source is inside the main lobe of the synthetic beam.
                 mask &= main_lobe
 
             if "sensitivity" in self.criteria:
-                # Ensure that on-source data corresponds to time samples where the
-                # beam sensitivity is above the choosen threshold (i.e., at least
+                # Ensure that on-source data corresponds to samples where the
+                # beam sensitivity is above the chosen threshold (i.e., at least
                 # `on_source_sens_threshold` times the maximum sensitivity found
                 # in the main lobe of the beam being considered).
-                sens_threshold = self.on_source_sens_threshold * max_sens
-                mask &= sens > sens_threshold[np.newaxis, :, :]
-
-        elif self.selection == "off-source":
+                mask &= sens > self.on_source_sens_threshold * peak
+        else:
             # Make mask to select off-source data
 
             if "offset" in self.criteria:
-                # Ensure that off-source data corresponds to time samples where
+                # Ensure that off-source data corresponds to samples where
                 # the source is far enough away from the synthetic beam (at least
                 # `off_source_exclude_window` synthetic beam half-widths away from
                 # the beam centre).
-                x_offset_lim = self.off_source_exclude_window * beam_width[:, :, 0] / 2
-                mask &= x_offset > x_offset_lim
-
+                mask &= offset > self.off_source_exclude_window
             if "sensitivity" in self.criteria:
-                # Ensure that off-source data corresponds to time samples where
-                # the beam sensitivity is below the choosen threshold (at most
+                # Ensure that off-source data corresponds to samples where
+                # the beam sensitivity is below the chosen threshold (at most
                 # `off_source_sens_ceiling` times the maximum sensitivity found
                 # in the main lobe of the beam being considered).
-                sens_threshold = self.off_source_sens_ceiling * max_sens
-                mask &= sens < sens_threshold[np.newaxis, :, :]
+                mask &= sens < self.off_source_sens_ceiling * peak
 
-        # The mask created above has axes (time, beam, phys_freq). Convert this
-        # back to the axes used in the hfb containers (freq, subfreq, beam, time):
-        # First swap axes to get (phys_freq, beam, time). Then reshape the array
-        # to convert phys_freq to freq and subfreq.
-        mask = np.swapaxes(mask, 0, 2)
-        mask = mask.reshape(nfreq, nsubfreq, nbeam, ntime)
+        # With an ra axis and without wrap, never select the samples on the other
+        # side of 0/360 from the source, i.e. where ra - ra_source (before
+        # wrapping) is outside -180 ... 180, e.g. RA 1 for a source at 359
+        if samp == "ra" and not self.wrap:
+            mask &= ((ra - src_ra >= -180.0) & (ra - src_ra < 180.0))[:, None, None]
 
-        self.log.info(
-            f"Average number of {self.selection} time samples selected: "
-            f"{mask.sum(axis=3).mean():.1f}"
+        # The mask created above has axes (sample, beam, freq). Convert it to the
+        # local axes of the weights: split beam and freq back into their axes
+        # (e.g. beam_ew and el, or freq and subfreq), keep the local samples,
+        # put the axes in the order of the weights, and give any other axis
+        # (e.g. csd) length 1 so that the mask broadcasts along it.
+        names = [samp, *beam_axes, *freq_axes]
+        mask = mask.reshape(
+            [len(posxy)] + [wloc.shape[axes.index(a)] for a in names[1:]]
+        )[loc[samp]]
+        mask = mask.transpose([names.index(a) for a in axes if a in names])
+        mask = mask.reshape(
+            [wloc.shape[i] if a in names else 1 for i, a in enumerate(axes)]
         )
 
-        # Create container to hold output
-        out = containers.HFBData(copy_from=stream)
+        self.log.info(
+            f"Average number of {self.selection} samples selected: "
+            f"{mask.sum(axis=axes.index(samp)).mean():.1f}"
+        )
+
+        # Copy of the container, with the weights of the samples not selected set
+        # to zero
+        out = stream.copy()
 
         # Set weights of non-selected samples to zero
-        weight = stream.weight[:] * mask.astype(float)
-        out.weight[:] = weight
+        oweight = out.weight[:]
+        getattr(oweight, "local_array", oweight)[:] = wloc * mask
 
         # Return output container
         return out
