@@ -5,7 +5,10 @@ Functions
 - :py:func:`ra_window_pixels`
 - :py:func:`interpolation_linear`
 - :py:func:`ensure_list`
+- :py:func:`clamping_chunks`
 """
+
+from itertools import pairwise
 
 import numpy as np
 from ch_ephem.coord import bmxy_to_hadec
@@ -198,3 +201,42 @@ def ensure_list(x):
         y = [x]
 
     return y
+
+
+def clamping_chunks(beam_mdl, beam_ns, freq, max_coarse=8):
+    """Split the freq axis into chunks where the NS beam position is constant.
+
+    The CHIME/FRB beam model clamps the NS beam positions, so they jump at some
+    frequencies, and the spectra are not smooth across a jump. The chunks end at
+    the jumps, and chunks longer than `max_coarse` coarse channels are split.
+
+    Parameters
+    ----------
+    beam_mdl : beam_model.formed.FFTFormedActualBeamModel
+        CHIME/FRB beam model.
+    beam_ns : int
+        NS beam index.
+    freq : np.ndarray
+        Frequencies (MHz) of the high-resolution freq axis, made of whole coarse
+        channels of 128 sub-channels each.
+    max_coarse : int
+        Maximum length of a chunk, in coarse channels. Default 8.
+
+    Returns
+    -------
+    edges : np.ndarray
+        Indices along `freq` of the edges of the chunks, from 0 to len(freq).
+    """
+    nsub = 128
+    if len(freq) % nsub:
+        raise ValueError(f"The freq axis must be whole coarse channels of {nsub}.")
+
+    # NS beam position at the centre of each coarse channel, and the coarse
+    # channels where it jumps
+    y = beam_mdl.get_beam_positions(beam_ns, freq[nsub // 2 :: nsub]).squeeze()[:, 1]
+    bounds = np.r_[0, np.flatnonzero(np.abs(np.diff(y)) > 0.1) + 1, len(y)]
+
+    # Split the chunks longer than max_coarse
+    starts = [np.arange(a, b, max_coarse) for a, b in pairwise(bounds)]
+
+    return np.r_[np.concatenate(starts), len(y)] * nsub
