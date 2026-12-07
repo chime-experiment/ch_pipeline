@@ -11,7 +11,6 @@ Tasks
 
 import beam_model.formed as fm
 import numpy as np
-from beam_model.composite import FutureMostAccurateCompositeBeamModel
 from caput import config
 from caput.containers import copy_datasets_filter, empty_like
 from caput.memdata import MemDiskGroup
@@ -23,6 +22,7 @@ from mpi4py import MPI
 from . import containers
 from .io import BeamSelectionMixin
 from .util import (
+    MostAccurateCompositeBeamModel,
     ra_window_pixels,
     source_beam_offset,
     source_position,
@@ -359,7 +359,7 @@ class SelectTransit(tasklib.base.ContainerTask):
                     f"Available criteria are: {available_criteria}"
                 )
 
-        self._beam_mdl = FutureMostAccurateCompositeBeamModel(interpolate_bad_freq=True)
+        self._beam_mdl = MostAccurateCompositeBeamModel(interpolate_bad_freq=True)
 
     def process(self, stream):
         """Find transit data for the given beams.
@@ -413,7 +413,7 @@ class SelectTransit(tasklib.base.ContainerTask):
             freq = (freq[:, np.newaxis] + subfreq).ravel()
 
         # Extract beam indices, then change format for sensitivity calculations.
-        # The beam_model package uses a format (referred to here as `beam_number`)
+        # The beam model uses a format (referred to here as `beam_number`)
         # where the EW beam index is indicated by thousands, and the NS beam index
         # by the remaining digits (a number ranging from 0 to 255). For example,
         # the indices [12, 268, 524, 780] will be changed to [12, 1012, 2012, 3012]

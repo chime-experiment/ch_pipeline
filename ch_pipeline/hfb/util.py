@@ -10,10 +10,23 @@ Functions
 - :py:func:`ensure_list`
 """
 
+import cfbm
 import numpy as np
 from ch_ephem.coord import bmxy_to_hadec
 from ch_util.hfbcat import HFBCatalog
 from draco.util import tools
+
+
+class MostAccurateCompositeBeamModel(
+    cfbm.composite._DataDrivenPrimaryMixin, cfbm.formed.FFTFormedActualBeamModel
+):
+    """Composite beam model: data-driven primary beam x FFT-formed beams.
+
+    The same model as `FutureMostAccurateCompositeBeamModel` in `beam_model`,
+    built from the parts in cfbm, the public CHIME/FRB beam model, as suggested
+    by its authors, until cfbm provides it. Unlike `cfbm.CompositeBeamModel`,
+    the formed beams have the analytic shape in NS as well as EW (not sinc^2).
+    """
 
 
 def source_position(
@@ -76,7 +89,7 @@ def source_beam_offset(beam_mdl, beam_number, posxy, freq):
 
     Parameters
     ----------
-    beam_mdl : beam_model.composite.FutureMostAccurateCompositeBeamModel
+    beam_mdl : MostAccurateCompositeBeamModel
         Beam model.
     beam_number : array_like of int
         Beams in the beam-model format: EW index * 1000 + NS index.
@@ -105,7 +118,7 @@ def source_sensitivity(beam_mdl, beam_number, posxy, freq, main_lobe):
 
     Parameters
     ----------
-    beam_mdl : beam_model.composite.FutureMostAccurateCompositeBeamModel
+    beam_mdl : MostAccurateCompositeBeamModel
         Beam model.
     beam_number : array_like of int
         Beams in the beam-model format: EW index * 1000 + NS index.

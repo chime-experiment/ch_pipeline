@@ -21,7 +21,6 @@ Tasks
 """
 
 import numpy as np
-from beam_model.composite import FutureMostAccurateCompositeBeamModel
 from caput import config, mpiarray
 from caput.algorithms import median
 from caput.containers import empty_like
@@ -37,6 +36,7 @@ from skyfield.starlib import Star
 
 from . import containers
 from .util import (
+    MostAccurateCompositeBeamModel,
     ensure_list,
     interpolation_linear,
     source_beam_offset,
@@ -689,9 +689,8 @@ class OnOffDifference(tasklib.base.ContainerTask):
         samples from each RA sample, inner < distance <= outer, on both sides.
         Required in the 'degree' mode.
     wrap : bool
-        Whether off-source samples can come from across 0/360 (and, in the
-        'pixel' and 'degree' modes, from around the ends of the RA axis).
-        Default is False.
+        Whether off-source samples can come from across 0/360. Default is
+        False.
     off_source_sens_ceiling : float
         Fraction of the main-lobe peak sensitivity below which samples are
         off-source. Used in the 'sens' mode. Default is 0.01.
@@ -735,7 +734,7 @@ class OnOffDifference(tasklib.base.ContainerTask):
             catalog.validate()
         self._catalog = catalog
 
-        self._beam_mdl = FutureMostAccurateCompositeBeamModel(interpolate_bad_freq=True)
+        self._beam_mdl = MostAccurateCompositeBeamModel(interpolate_bad_freq=True)
 
     def process(self, stream):
         """Subtract the mean of the off-source data from the on-source data.
@@ -769,6 +768,11 @@ class OnOffDifference(tasklib.base.ContainerTask):
         ra = stream.ra[:]
         nra = len(ra)
 
+        # RA step (deg), and whether the RA axis covers the whole circle (a
+        # full-day ring map) rather than a cutout
+        dra = np.median(np.abs(np.diff(np.unwrap(ra, period=360.0))))
+        full_circle = np.isclose(nra * dra, 360.0, rtol=1e-3)
+
         if self.mode in ("pixel", "degree"):
             # Distances k (in RA samples) of the off-source samples from each RA
             # sample r, used on both sides: s = r - k and s = r + k
@@ -783,7 +787,6 @@ class OnOffDifference(tasklib.base.ContainerTask):
                     self.source_ra,
                     self.source_dec,
                 )
-                dra = np.median(np.abs(np.diff(np.unwrap(ra, period=360.0))))
                 k = np.arange(1, nra)
                 theta = np.degrees(
                     2
@@ -810,9 +813,6 @@ class OnOffDifference(tasklib.base.ContainerTask):
 
             # Weighted mean of the off-source samples of every RA sample r,
             #   off[r] = sum_k kernel[k] w[r + k] d[r + k] / sum_k kernel[k] w[r + k]
-            # The sums for all r at once are a correlation along ra. With wrap,
-            # the RA axis is circular. Without, it is split at 0/360 (if it
-            # crosses it), and samples beyond the ends of each part count as 0.
             if self.wrap:
                 parts = [np.arange(nra)]
             else:
@@ -826,7 +826,7 @@ class OnOffDifference(tasklib.base.ContainerTask):
                         x[:, :, p].astype(np.float64),
                         kernel,
                         axis=2,
-                        mode="wrap" if self.wrap else "constant",
+                        mode="wrap" if self.wrap and full_circle else "constant",
                     )
 
         else:
@@ -860,7 +860,7 @@ class OnOffDifference(tasklib.base.ContainerTask):
             )
             cand = sens < self.off_source_sens_ceiling * peak
 
-            shape = (nra, data.shape[0], data.shape[1], -1)
+            shape = (nra, data.shape[0], data.shape[1], data.shape[3])
             offset = offset.reshape(shape).transpose(1, 2, 0, 3)
             cand = cand.reshape(shape).transpose(1, 2, 0, 3) & (weight > 0)
 
@@ -893,10 +893,7 @@ class OnOffDifference(tasklib.base.ContainerTask):
                 "have no off-source samples; their weights are set to zero."
             )
 
-        # If the weight is zero, ifft above returns very small, but non-zero
-        # value for n. This number goes to the denominator of weighted mean
-        # and makes the weighted mean very large. To avoid such numerical
-        # error (10^-16), zero n whereever weight is zero.
+        # No on-off estimate where there is no on-source data
         sum_weight[weight == 0] = 0
 
         # Weighted average of off-source data
@@ -916,8 +913,8 @@ class OnOffDifference(tasklib.base.ContainerTask):
         # On-source variance
         var = tools.invert_no_zero(weight)
 
-        # Weight of average of off-source data is the sum over weights
-        # That sum if given by n. So variance is 1/n
+        # The weight of the mean of the off-source data is the sum of their
+        # weights, so its variance is 1 / sum_weight
         var_off = tools.invert_no_zero(sum_weight)
 
         # variance of on-off data
