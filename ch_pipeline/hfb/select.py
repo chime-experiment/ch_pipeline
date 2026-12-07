@@ -24,6 +24,8 @@ from draco.core.io import get_telescope
 from mpi4py import MPI
 from scipy.constants import c as speed_of_light
 
+from ch_pipeline.analysis.flagging import daytime_flag
+
 from . import containers
 from .io import BeamSelectionMixin
 from .util import ra_window_pixels, transit_doppler
@@ -293,25 +295,37 @@ class SelectDays(tasklib.base.ContainerTask):
         [30, 60], about the best for comparing the two ends.
     """
 
-    csd_range = config.Property(proptype=list, default=None)
-    csd_list = config.Property(proptype=list, default=None)
-    csd_exclude = config.Property(proptype=list, default=None)
+    csd_range = config.list_type()
+    csd_list = config.list_type(int)
+    csd_exclude = config.list_type(int)
     night_only = config.Property(proptype=bool, default=False)
-    doppler_side = config.Property(proptype=str, default=None)
-    doppler_range = config.Property(proptype=list, default=[30, 60])
+    doppler_side = config.enum(["pos", "neg"], default=None)
+    doppler_range = config.list_type(length=2, default=[30, 60])
 
     def setup(self, catalog=None):
-        """Take the catalog of sources, needed for `night_only` and `doppler_side`.
+        """Check the selections, and take the catalog of sources.
 
         Parameters
         ----------
         catalog : HFBAbsorberCatalog, optional
-            Catalog with the position of each source, by object_id.
+            Catalog with the position of each source, by object_id. Needed for
+            `night_only` and `doppler_side`.
         """
-        if self.doppler_side not in (None, "pos", "neg"):
-            raise config.CaputConfigError(
-                f"doppler_side must be 'pos' or 'neg', got {self.doppler_side}."
-            )
+        if self.csd_range is not None:
+            # One range [start, end], or several [[start1, end1], ...]: as an
+            # array of shape (number of ranges, 2), each with start < end
+            ranges = np.atleast_2d(self.csd_range)
+            if (
+                ranges.ndim != 2
+                or ranges.shape[1] != 2
+                or np.any(ranges[:, 0] >= ranges[:, 1])
+            ):
+                raise config.CaputConfigError(
+                    "csd_range must be [start, end] or [[start1, end1], ...] "
+                    f"with start < end, got {self.csd_range}."
+                )
+            self._csd_ranges = ranges
+
         lo, hi = self.doppler_range
         if not 0.0 <= lo <= hi <= 180.0:
             raise config.CaputConfigError(
@@ -342,7 +356,7 @@ class SelectDays(tasklib.base.ContainerTask):
         Parameters
         ----------
         stream : containers.HFBHighResRingMapStack or HFBHighResBeamAvgRingMapStack
-            Absorber stack, with csd as the first axis.
+            Absorber stack, with a csd axis.
 
         Returns
         -------
@@ -352,59 +366,39 @@ class SelectDays(tasklib.base.ContainerTask):
         # Distribute over freq, so that every rank holds all days
         stream.redistribute("freq")
 
-        # Load data and weights
-        data = stream.hfb[:]
-        weight = stream.weight[:]
-
-        # Change data and weights to numpy arrays, so that they can be indexed
-        distributed = isinstance(data, mpiarray.MPIArray)
-        if distributed:
-            data = data.local_array
-            weight = weight.local_array
-
         # Build a mask of the days to keep, applying each criterion in turn
         csd = np.asarray(stream.index_map["csd"])
 
         # Days with data, over the frequencies of all ranks
-        keep = np.any(weight > 0, axis=tuple(range(1, weight.ndim))).astype(int)
-        if distributed:
-            stream.comm.Allreduce(MPI.IN_PLACE, keep, op=MPI.MAX)
-        keep = keep.astype(bool)
+        weight = stream.weight[:].view(np.ndarray)
+        axes = list(stream.weight.attrs["axis"])
+        other = tuple(i for i, ax in enumerate(axes) if ax != "csd")
+        keep = (weight > 0).any(axis=other)
+        keep = mpiarray.MPIArray.wrap(keep[:, np.newaxis], axis=1, comm=stream.comm)
+        keep = keep.allgather().any(axis=1)
 
         if self.csd_range is not None:
-            # Accept a single [start, end] or a list of them
-            ranges = np.atleast_2d(np.asarray(self.csd_range, dtype=float))
-            if ranges.shape[1] != 2:
-                raise config.CaputConfigError(
-                    f"csd_range must be [start, end] or a list of them, got {self.csd_range}."
-                )
-            keep &= np.any([(csd >= s) & (csd < e) for s, e in ranges], axis=0)
+            # Inside any of the ranges
+            r = self._csd_ranges
+            inside = (csd[:, np.newaxis] >= r[:, 0]) & (csd[:, np.newaxis] < r[:, 1])
+            keep &= inside.any(axis=1)
 
         if self.csd_list is not None:
-            keep &= np.isin(csd.astype(int), np.asarray(self.csd_list, dtype=int))
+            keep &= np.isin(csd.astype(int), self.csd_list)
 
         if self.csd_exclude is not None:
-            keep &= ~np.isin(csd.astype(int), np.asarray(self.csd_exclude, dtype=int))
+            keep &= ~np.isin(csd.astype(int), self.csd_exclude)
+
+        # Transit time, Doppler factor and orbital phase on each day
+        if self.night_only or self.doppler_side:
+            ra, dec = self._pos[stream.attrs.get("object_id", stream.attrs.get("tag"))]
+            time, factor, phase = transit_doppler(csd, ra, dec, self.observer)
 
         if self.night_only:
-            ra, dec = self._pos[stream.attrs.get("object_id", stream.attrs.get("tag"))]
-            time, factor, phase = transit_doppler(csd, ra, dec, self.observer)
-
-            # Day time is from each sunrise to the next sunset
-            rises = self.observer.solar_rising(time.min() - 86400.0, time.max())
-            sets = self.observer.solar_setting(
-                time.min() - 86400.0, time.max() + 86400.0
-            )
-            last_rise = rises[
-                np.maximum(np.searchsorted(rises, time, side="right") - 1, 0)
-            ]
-            next_set = sets[np.minimum(np.searchsorted(sets, last_rise), sets.size - 1)]
-            keep &= ~((time >= last_rise) & (time < next_set))
+            # Drop the days on which the source transits between sunrise and sunset
+            keep &= ~daytime_flag(time)
 
         if self.doppler_side:
-            ra, dec = self._pos[stream.attrs.get("object_id", stream.attrs.get("tag"))]
-            time, factor, phase = transit_doppler(csd, ra, dec, self.observer)
-
             # Angle within the chosen half: 0 -> 90 (the end) -> 180; days
             # in the other half get angles above 180 and are never kept
             angle = (phase + (0.0 if self.doppler_side == "pos" else 180.0)) % 360.0
