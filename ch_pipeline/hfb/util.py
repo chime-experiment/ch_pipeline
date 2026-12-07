@@ -103,53 +103,49 @@ def interpolation_linear(x, y, w, xeval, mode="zero", xperiod=None):
         if not xperiod:
             raise ValueError("xperiod needed if mode is 'wrap'")
 
-        # Wrap xeval points over period
-        xeval %= xperiod
+        # Make x increasing (it can cross the end of a period, e.g. RA 359.9 to
+        # 0.1), and bring xeval (without changing the input) to within half a
+        # period of the middle of x
+        x = np.unwrap(np.asarray(x, dtype=float), period=xperiod)
+        xmid = 0.5 * (x[0] + x[-1])
+        xeval = np.asarray(xeval, dtype=float) - xmid + 0.5 * xperiod
+        xeval = xmid + xeval % xperiod - 0.5 * xperiod
+
+        # If x covers the whole period (e.g. a full-day ring map), add a copy of
+        # the points one period before and one period after, so that points
+        # beyond one end are interpolated with the other end. Otherwise (e.g. a
+        # cutout), the ends are not next to each other, so points beyond them
+        # are set to zero, as in the "zero" mode.
+        step = np.median(np.diff(x)) if x.size > 1 else 0.0
+        if x[-1] - x[0] + step >= xperiod * (1 - 1e-3):
+            x = np.concatenate([x - xperiod, x, x + xperiod])
+            y = np.concatenate([y, y, y])
+            w = np.concatenate([w, w, w])
+        else:
+            mode = "zero"
 
     # Find indices of x points left and right of xeval points
     index = np.searchsorted(x, xeval, side="left")
     ind1 = index - 1
     ind2 = index
 
-    if mode == "wrap":
-        # Find points below the range of x and overwrite left index with the index
-        # at the end of x
-        below = np.flatnonzero(ind1 == -1)
-        if below.size > 0:
-            ind1[below] = x.size - 1
+    # Find points below the range of x and overwrite left index with the index
+    # at the end of x
+    below = np.flatnonzero(ind1 == -1)
+    if below.size > 0:
+        ind1[below] = 0
+        ind2[below] = 1
 
-        # Find points above the range of x and overwrite right index with the index
-        # at the strart of x
-        above = np.flatnonzero(ind2 == x.size)
-        if above.size > 0:
-            ind2[above] = 0
-
-    else:
-        # Find points below the range of x and overwrite left and right indices
-        # with the two indices at the start of x for extrapolation
-        below = np.flatnonzero(ind1 == -1)
-        if below.size > 0:
-            ind1[below] = 0
-            ind2[below] = 1
-
-        # Find points above the range of x and overwrite left and right indices
-        # with the two indices at the end of x for extrapolation
-        above = np.flatnonzero(ind2 == x.size)
-        if above.size > 0:
-            ind1[above] = x.size - 2
-            ind2[above] = x.size - 1
+    # Find points above the range of x and overwrite right index with the index
+    # at the strart of x
+    above = np.flatnonzero(ind2 == x.size)
+    if above.size > 0:
+        ind1[above] = x.size - 2
+        ind2[above] = x.size - 1
 
     # Compute intervals
     adx1 = xeval - x[ind1]
     adx2 = x[ind2] - xeval
-
-    if mode == "wrap":
-        # For points below and above the range of x, overwrite the interval,
-        # adjusting for the period
-        if below.size > 0:
-            adx1[below] = xeval - x[ind1] - xperiod
-        if above.size > 0:
-            adx2[above] = x[ind2] + xperiod - xeval
 
     # Compute relative weights of left and right points
     norm = tools.invert_no_zero(adx1 + adx2)
