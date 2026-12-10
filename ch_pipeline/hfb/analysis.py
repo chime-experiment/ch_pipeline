@@ -54,7 +54,7 @@ class MatchedFilterSearch(tasklib.base.ContainerTask):
         Minimum fraction of the template on samples with data. Default 0.1.
     """
 
-    width = config.Property(proptype=list, default=None)
+    width = config.Property(proptype=list)
     poly_order = config.Property(proptype=int, default=1)
     min_coverage = config.Property(proptype=float, default=0.1)
 
@@ -104,7 +104,12 @@ class MatchedFilterSearch(tasklib.base.ContainerTask):
         beam_ns = stream.beam_ns[el0 : el0 + data.shape[0]]
 
         for iel, bns in enumerate(beam_ns):
-            edges = clamping_chunks(self.beam_mdl, bns, stream.freq)
+            edges = clamping_chunks(
+                self.beam_mdl,
+                bns,
+                stream.freq,
+                nsub=int(stream.attrs.get("nsubfreq", 128)),
+            )
 
             for f0, f1 in pairwise(edges):
                 # Spectra of this chunk, one per row

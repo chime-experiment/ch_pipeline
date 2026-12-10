@@ -21,7 +21,6 @@ Tasks
 """
 
 import numpy as np
-from beam_model.formed import FFTFormedActualBeamModel
 from caput import config, mpiarray
 from caput.algorithms import median
 from caput.containers import empty_like
@@ -823,6 +822,8 @@ class AlignEWBeams(tasklib.base.ContainerTask):
 
     def setup(self):
         """Load offsets and reference angles from CHIME/FRB beam model."""
+        from beam_model.formed import FFTFormedActualBeamModel
+
         # Get the offsets in CHIME/FRB x coord (in deg) of the EW beams and the
         # reference zenith angles (CHIME/FRB y coord; in deg) of the NS beams
         # from the CHIME/FRB beam model
