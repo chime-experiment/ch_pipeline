@@ -203,7 +203,7 @@ def ensure_list(x):
     return y
 
 
-def clamping_chunks(beam_mdl, beam_ns, freq, max_coarse=8):
+def clamping_chunks(beam_mdl, beam_ns, freq, nsub=128, max_coarse=8):
     """Split the freq axis into chunks where the NS beam position is constant.
 
     The CHIME/FRB beam model clamps the NS beam positions, so they jump at some
@@ -218,7 +218,10 @@ def clamping_chunks(beam_mdl, beam_ns, freq, max_coarse=8):
         NS beam index.
     freq : np.ndarray
         Frequencies (MHz) of the high-resolution freq axis, made of whole coarse
-        channels of 128 sub-channels each.
+        channels of `nsub` sub-channels each.
+    nsub : int
+        Number of sub-channels per coarse channel, e.g. the `nsubfreq`
+        attribute of the container. Default 128.
     max_coarse : int
         Maximum length of a chunk, in coarse channels. Default 8.
 
@@ -227,16 +230,24 @@ def clamping_chunks(beam_mdl, beam_ns, freq, max_coarse=8):
     edges : np.ndarray
         Indices along `freq` of the edges of the chunks, from 0 to len(freq).
     """
-    nsub = 128
     if len(freq) % nsub:
         raise ValueError(f"The freq axis must be whole coarse channels of {nsub}.")
 
-    # NS beam position at the centre of each coarse channel, and the coarse
-    # channels where it jumps
-    y = beam_mdl.get_beam_positions(beam_ns, freq[nsub // 2 :: nsub]).squeeze()[:, 1]
-    bounds = np.r_[0, np.flatnonzero(np.abs(np.diff(y)) > 0.1) + 1, len(y)]
+    # NS beam position y at the centre of each coarse channel.
+    centre = freq[nsub // 2 :: nsub]
+    y = beam_mdl.get_beam_positions(beam_ns, centre)[0, :, 1]
 
-    # Split the chunks longer than max_coarse
-    starts = [np.arange(a, b, max_coarse) for a, b in pairwise(bounds)]
+    # Coarse channels where y jumps (the first channel after each jump)
+    jumps = np.flatnonzero(np.abs(np.diff(y)) > 0.1) + 1
 
-    return np.r_[np.concatenate(starts), len(y)] * nsub
+    # Chunks from one jump to the next, each split into pieces of at most
+    # max_coarse coarse channels. E.g. 13 channels, jumps at 3 and 9 and
+    # max_coarse = 4: bounds [0, 3, 9, 13] -> edges [0, 3, 7, 9, 13]
+    bounds = [0, *jumps, len(y)]
+    edges = []
+    for start, end in pairwise(bounds):
+        edges.extend(range(start, end, max_coarse))
+    edges.append(len(y))
+
+    # From coarse channels to samples of the high-res freq axis
+    return np.array(edges) * nsub

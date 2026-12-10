@@ -17,11 +17,8 @@ Tasks
 - :py:class:`OnOffDifference`
 - :py:class:`MedianSubtraction`
 - :py:class:`AlignEWBeams`
-- :py:class:`HPFFrequency`
 - :py:class:`DopplerShift`
 """
-
-from itertools import pairwise
 
 import numpy as np
 from beam_model.formed import FFTFormedActualBeamModel
@@ -38,7 +35,7 @@ from skyfield.positionlib import Angle
 from skyfield.starlib import Star
 
 from . import containers
-from .util import clamping_chunks, ensure_list, interpolation_linear
+from .util import ensure_list, interpolation_linear
 
 
 class Average(tasklib.base.ContainerTask):
@@ -826,8 +823,6 @@ class AlignEWBeams(tasklib.base.ContainerTask):
 
     def setup(self):
         """Load offsets and reference angles from CHIME/FRB beam model."""
-        from beam_model.formed import FFTFormedActualBeamModel
-
         # Get the offsets in CHIME/FRB x coord (in deg) of the EW beams and the
         # reference zenith angles (CHIME/FRB y coord; in deg) of the NS beams
         # from the CHIME/FRB beam model
@@ -888,97 +883,6 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         out = containers.HFBHighResRingMap(copy_from=stream)
         out.data[:] = data_aligned
         out.weight[:] = weight_aligned
-
-        return out
-
-
-class HPFFrequency(tasklib.base.ContainerTask):
-    """High-pass filter the spectra along frequency.
-
-    The freq axis is split into chunks at the jumps of the NS beam position (see
-    :func:`util.clamping_chunks`). In each chunk, the weighted mean of every
-    spectrum is removed, and then its smooth part: Fourier modes with periods
-    down to `tau` channels, fit by weighted least squares with a Gaussian prior
-    of width `prior` on their amplitudes. In chunks shorter than `tau`, `tau`
-    is the length of the chunk.
-
-    Attributes
-    ----------
-    tau : int
-        Shortest period of the removed modes, in freq channels. Default 384.
-    prior : float
-        Standard deviation of the prior on the mode amplitudes, in the units of
-        the data. Default 2.
-    """
-
-    tau = config.Property(proptype=int, default=384)
-    prior = config.Property(proptype=float, default=2.0)
-
-    def setup(self):
-        """Load the CHIME/FRB beam model, used to find the chunks."""
-        self.beam_mdl = FFTFormedActualBeamModel()
-
-    def process(self, stream):
-        """High-pass filter the data along frequency.
-
-        Parameters
-        ----------
-        stream : containers.HFBHighResRingMap or containers.HFBHighResRingMapStack
-            Container with HFB data and weights, with el and freq axes.
-
-        Returns
-        -------
-        out : same as stream
-            Container with the filtered data and the same weights.
-        """
-        # All frequencies on each rank
-        stream.redistribute("el")
-        out = empty_like(stream)
-        out.redistribute("el")
-        out.weight[:].local_array[:] = stream.weight[:].local_array
-
-        # Local data, weight and output with el first and freq last (views)
-        axes = list(stream.hfb.attrs["axis"])
-        iax = [axes.index("el"), axes.index("freq")]
-        data, weight, hpf = (
-            np.moveaxis(x[:].local_array, iax, [0, -1])
-            for x in (stream.hfb, stream.weight, out.hfb)
-        )
-        hpf[:] = 0.0
-
-        # NS beams on this rank
-        el0 = stream.hfb[:].local_offset[iax[0]]
-        beam_ns = stream.beam_ns[el0 : el0 + data.shape[0]]
-
-        for iel, bns in enumerate(beam_ns):
-            edges = clamping_chunks(self.beam_mdl, bns, stream.freq)
-
-            for f0, f1 in pairwise(edges):
-                # Spectra of this chunk, one per row
-                n = f1 - f0
-                d = data[iel, ..., f0:f1].reshape(-1, n)
-                w = weight[iel, ..., f0:f1].reshape(-1, n)
-
-                # Remove the weighted mean
-                wsum = w.sum(axis=-1, keepdims=True)
-                d = d - (w * d).sum(axis=-1, keepdims=True) * tools.invert_no_zero(wsum)
-
-                # Fourier modes, (freq, mode), padded by tau on either side
-                tau = min(self.tau, n)
-                nmodes = int(np.ceil((n + 2 * tau) / tau))
-                modes = np.arange(-nmodes, nmodes) / (n + 2 * tau)
-                F = np.exp(2.0j * np.pi * np.arange(n)[:, None] * modes[None, :])
-
-                # Fit the modes with the prior, (row, mode), and remove them
-                ci = np.einsum("fm,rf,fn->rmn", F.conj(), w, F)
-                ci += np.eye(len(modes)) / self.prior**2
-                amp = np.linalg.solve(ci, (F.conj().T @ (w * d).T).T[..., None])
-                smooth = np.einsum("fm,rm->rf", F, amp[..., 0]).real
-
-                # Rows without any data stay zero
-                hpf[iel, ..., f0:f1] = np.where(wsum > 0, d - smooth, 0.0).reshape(
-                    hpf[iel, ..., f0:f1].shape
-                )
 
         return out
 
