@@ -628,7 +628,7 @@ class HFBHighResBeamAvgRingMap(HFBRingMapBase, HFBHighResContainer):
     }
 
 
-class HFBSearchResult(HFBRingMapBase, HFBHighResContainer):
+class HFBSearchResult(HFBBeamRingMap, HFBHighResContainer):
     """Container for holding results of matched filtering.
 
     For each template width and every spectrum and frequency, it holds the
