@@ -5,6 +5,7 @@ Tasks
 - :py:class:`SelectBeam`
 - :py:class:`SelectBeamsAroundSources`
 - :py:class:`SelectFreqAroundSources`
+- :py:class:`SelectDays`
 - :py:class:`SelectTransit`
 - :py:class:`ExtractAbsorberCutouts`
 """
@@ -12,18 +13,22 @@ Tasks
 import beam_model.formed as fm
 import numpy as np
 from beam_model.composite import FutureMostAccurateCompositeBeamModel
-from caput import config
+from caput import config, mpiarray
 from caput.containers import copy_datasets_filter, empty_like
 from caput.memdata import MemDiskGroup
 from caput.pipeline import tasklib
 from ch_ephem.coord import bmxy_to_hadec
+from ch_ephem.observers import chime
 from ch_util.hfbcat import HFBCatalog
 from draco.core.io import get_telescope
 from mpi4py import MPI
+from scipy.constants import c as speed_of_light
+
+from ch_pipeline.analysis.flagging import daytime_flag
 
 from . import containers
 from .io import BeamSelectionMixin
-from .util import ra_window_pixels
+from .util import ra_window_pixels, transit_doppler
 
 
 class SelectBeam(BeamSelectionMixin, tasklib.base.ContainerTask):
@@ -247,6 +252,182 @@ class SelectFreqAroundSources(tasklib.base.ContainerTask):
         newstream.redistribute("freq")
 
         return newstream
+
+
+class SelectDays(tasklib.base.ContainerTask):
+    """Keep a subset of the days in an absorber stack.
+
+    Days without data (all weights zero) are always dropped. The other days
+    are kept if they are inside `csd_range`, are in `csd_list`, are not in
+    `csd_exclude`, and transit at night if `night_only` (each only if given).
+
+    `doppler_side` then keeps days from one half of the orbit, e.g. to check
+    the Doppler correction. The orbital phase is the Sun's ecliptic longitude
+    minus the source's. The velocity toward the source is positive ("pos")
+    for phases 0 to 180 deg, largest at 90, and negative ("neg") for phases
+    -180 to 0 deg, most negative at -90. Within the chosen half, angles run
+    from 0 (velocity zero) through 90 (the end) to 180 (zero again), and the
+    days with angles in `doppler_range` [lo, hi] are kept. Days from
+    different years at the same phase have the same velocity, so they are
+    selected together.
+
+    Attributes
+    ----------
+    csd_range : list, optional
+        Keep days with start <= csd < end. Either one range, [start, end], or
+        several, [[start1, end1], [start2, end2], ...], in which case days
+        inside any of them are kept.
+    csd_list : list of int, optional
+        Keep only these CSDs (e.g. a list of good days).
+    csd_exclude : list of int, optional
+        Drop these CSDs.
+    night_only : bool
+        Keep only days on which the source transits between sunset and sunrise.
+        Default False.
+    doppler_side : {"pos", "neg"}, optional
+        Keep the days moving toward ("pos") or away from ("neg") the source.
+    doppler_range : list of float
+        [lo, hi]: angles (deg) within the half chosen by `doppler_side` to
+        keep, with 0 <= lo <= hi <= 180. That is the phase itself for "pos",
+        and the phase + 180 for "neg". [0, 180] is the whole half, [60, 120]
+        is 30 deg either side of the end. With days spread evenly over the
+        year, this keeps a fraction (hi - lo) / 360 of them. Default
+        [30, 60], about the best for comparing the two ends.
+    """
+
+    csd_range = config.list_type()
+    csd_list = config.list_type(int)
+    csd_exclude = config.list_type(int)
+    night_only = config.Property(proptype=bool, default=False)
+    doppler_side = config.enum(["pos", "neg"], default=None)
+    doppler_range = config.list_type(length=2, default=[30, 60])
+
+    def setup(self, catalog=None):
+        """Check the selections, and take the catalog of sources.
+
+        Parameters
+        ----------
+        catalog : HFBAbsorberCatalog, optional
+            Catalog with the position of each source, by object_id. Needed for
+            `night_only` and `doppler_side`.
+        """
+        if self.csd_range is not None:
+            # One range [start, end], or several [[start1, end1], ...]: as an
+            # array of shape (number of ranges, 2), each with start < end
+            ranges = np.atleast_2d(self.csd_range)
+            if (
+                ranges.ndim != 2
+                or ranges.shape[1] != 2
+                or np.any(ranges[:, 0] >= ranges[:, 1])
+            ):
+                raise config.CaputConfigError(
+                    "csd_range must be [start, end] or [[start1, end1], ...] "
+                    f"with start < end, got {self.csd_range}."
+                )
+            self._csd_ranges = ranges
+
+        lo, hi = self.doppler_range
+        if not 0.0 <= lo <= hi <= 180.0:
+            raise config.CaputConfigError(
+                f"doppler_range must be [lo, hi] with 0 <= lo <= hi <= 180, "
+                f"got {self.doppler_range}."
+            )
+        if (self.night_only or self.doppler_side) and catalog is None:
+            raise config.CaputConfigError(
+                "night_only and doppler_side need the absorber catalog (requires)."
+            )
+
+        self.observer = chime
+        # RA and dec (deg) of each source, by object_id
+        self._pos = (
+            {}
+            if catalog is None
+            else dict(
+                zip(
+                    map(str, catalog.index_map["object_id"]),
+                    zip(catalog["position"]["ra"][:], catalog["position"]["dec"][:]),
+                )
+            )
+        )
+
+    def process(self, stream):
+        """Select days.
+
+        Parameters
+        ----------
+        stream : containers.HFBHighResRingMapStack or HFBHighResBeamAvgRingMapStack
+            Absorber stack, with a csd axis.
+
+        Returns
+        -------
+        out : same type as `stream`
+            Same stack, restricted to the selected days.
+        """
+        # Distribute over freq, so that every rank holds all days
+        stream.redistribute("freq")
+
+        # Build a mask of the days to keep, applying each criterion in turn
+        csd = np.asarray(stream.index_map["csd"])
+
+        # Days with data, over the frequencies of all ranks
+        weight = stream.weight[:].view(np.ndarray)
+        axes = list(stream.weight.attrs["axis"])
+        other = tuple(i for i, ax in enumerate(axes) if ax != "csd")
+        keep = (weight > 0).any(axis=other)
+        keep = mpiarray.MPIArray.wrap(keep[:, np.newaxis], axis=1, comm=stream.comm)
+        keep = keep.allgather().any(axis=1)
+
+        if self.csd_range is not None:
+            # Inside any of the ranges
+            r = self._csd_ranges
+            inside = (csd[:, np.newaxis] >= r[:, 0]) & (csd[:, np.newaxis] < r[:, 1])
+            keep &= inside.any(axis=1)
+
+        if self.csd_list is not None:
+            keep &= np.isin(csd.astype(int), self.csd_list)
+
+        if self.csd_exclude is not None:
+            keep &= ~np.isin(csd.astype(int), self.csd_exclude)
+
+        # Transit time, Doppler factor and orbital phase on each day
+        if self.night_only or self.doppler_side:
+            ra, dec = self._pos[stream.attrs.get("object_id", stream.attrs.get("tag"))]
+            time, factor, phase = transit_doppler(csd, ra, dec, self.observer)
+
+        if self.night_only:
+            # Drop the days on which the source transits between sunrise and sunset
+            keep &= ~daytime_flag(time)
+
+        if self.doppler_side:
+            # Angle within the chosen half: 0 -> 90 (the end) -> 180; days
+            # in the other half get angles above 180 and are never kept
+            angle = (phase + (0.0 if self.doppler_side == "pos" else 180.0)) % 360.0
+            lo, hi = self.doppler_range
+            keep &= (angle >= lo) & (angle <= hi)
+            if keep.any():
+                v = (factor[keep] - 1.0) * speed_of_light / 1e3
+                self.log.info(
+                    f"Doppler {self.doppler_side}: {keep.sum()} days, velocity "
+                    f"toward the source {v.min():.1f} to {v.max():.1f} km/s."
+                )
+
+        if not keep.any():
+            raise RuntimeError("No days left after the selection.")
+
+        self.log.info(f"Kept {keep.sum()} of {csd.size} days.")
+
+        # Create output container of the same type as the input, with the selected days only
+        out = stream.__class__(
+            csd=stream.index_map["csd"][keep], axes_from=stream, attrs_from=stream
+        )
+        out.redistribute("freq")
+
+        # Copy every dataset
+        copy_datasets_filter(
+            stream, out, selection={"csd": np.flatnonzero(keep).tolist()}
+        )
+
+        return out
 
 
 class SelectTransit(tasklib.base.ContainerTask):
