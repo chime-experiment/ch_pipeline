@@ -6,15 +6,21 @@ Functions
 - :py:func:source_beam_offset`
 - :py:func:source_sensitivity`
 - :py:func:`ra_window_pixels`
+- :py:func:`transit_doppler`
 - :py:func:`interpolation_linear`
 - :py:func:`ensure_list`
 """
 
 import cfbm
 import numpy as np
+from caput.astro.skyfield import unix_to_skyfield_time
 from ch_ephem.coord import bmxy_to_hadec
 from ch_util.hfbcat import HFBCatalog
+from ch_util.hfbcat import get_doppler_shifted_freq
 from draco.util import tools
+from skyfield.framelib import ecliptic_frame
+from skyfield.positionlib import Angle
+from skyfield.starlib import Star
 
 
 class MostAccurateCompositeBeamModel(
@@ -193,6 +199,43 @@ def ra_window_pixels(dec, freq, dra_deg, ra_step, beam_mdl, latitude, ns_grid=No
 
     # Scale the requested half-width and convert degrees to pixels.
     return int(np.ceil(dra_deg * ratio / ra_step))
+
+
+def transit_doppler(csd, ra, dec, observer):
+    """Transit time, Doppler factor and orbital phase of a source on each CSD.
+
+    Parameters
+    ----------
+    csd : np.ndarray
+        CSD of each day.
+    ra, dec : float
+        Position of the source, in degrees.
+    observer : caput.astro.observer.Observer
+        The telescope.
+
+    Returns
+    -------
+    time : np.ndarray
+        Unix time of transit.
+    factor : np.ndarray
+        Observed / rest frequency at transit, from the Earth's motion and
+        rotation (> 1 when moving toward the source).
+    phase : np.ndarray
+        Ecliptic longitude of the Sun minus that of the source, in degrees in
+        [-180, 180). The velocity toward the source is largest at +90 and most
+        negative at -90.
+    """
+    time = observer.lsd_to_unix(np.floor(csd) + ra / 360.0)
+    source = Star(ra=Angle(degrees=ra), dec=Angle(degrees=dec))
+    factor = get_doppler_shifted_freq(source, list(time), 1.0, observer)[0]
+
+    eph = observer.skyfield.ephemeris
+    earth = eph["earth"].at(unix_to_skyfield_time(time))
+    lon_sun = earth.observe(eph["sun"]).frame_latlon(ecliptic_frame)[1].degrees
+    lon_src = earth.observe(source).frame_latlon(ecliptic_frame)[1].degrees
+    phase = (lon_sun - lon_src + 180.0) % 360.0 - 180.0
+
+    return time, factor, phase
 
 
 def interpolation_linear(x, y, w, xeval, mode="zero", xperiod=None):
