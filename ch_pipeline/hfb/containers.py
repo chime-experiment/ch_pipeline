@@ -20,6 +20,7 @@ Containers
 - :py:class:`HFBHighResBeamAvgRingMapStack`
 - :py:class:`HFBSearchResult`
 - :py:class:`HFBRFIMask`
+- :py:class:`HFBRingMapRFIMaskStack`
 - :py:class:`HFBDirectionalRFIMaskBitmap`
 - :py:class:`HFBAbsorberCatalog`
 """
@@ -749,6 +750,46 @@ class HFBRFIMask(TODContainer, FreqContainer):
     def sens(self):
         """Get the sensitivity metric dataset."""
         return self.datasets["sens"]
+
+
+class HFBRingMapRFIMaskStack(FreqContainer, SiderealContainer):
+    """RFI masks of several sidereal days, for each EW beam and el."""
+
+    _axes = ("csd", "beam_ew", "el")
+
+    _dataset_spec: ClassVar = {
+        "mask": {
+            "axes": ["csd", "beam_ew", "el", "ra", "freq"],
+            "dtype": bool,
+            "initialise": True,
+            "distributed": True,
+            "distributed_axis": "csd",
+            "compression": COMPRESSION,
+            "compression_opts": COMPRESSION_OPTS,
+            "chunks": (20, 3, 5, 2000, 1664),
+            "truncate": True,
+        }
+    }
+
+    @property
+    def csd(self):
+        """The csd indices of the csd axis."""
+        return self.index_map["csd"]
+
+    @property
+    def beam_ew(self):
+        """The EW beam indices of the beam_ew axis."""
+        return self.index_map["beam_ew"]
+
+    @property
+    def el(self):
+        """The el indices of the el axis."""
+        return self.index_map["el"]
+
+    @property
+    def mask(self):
+        """Get the mask dataset."""
+        return self.datasets["mask"]
 
 
 class HFBDirectionalRFIMaskBitmap(FreqContainer, TODContainer):
