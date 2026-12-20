@@ -629,8 +629,13 @@ class HFBHighResBeamAvgRingMap(HFBRingMapBase, HFBHighResContainer):
     }
 
 
-class HFBSearchResult(HFBRingMapBase, HFBHighResContainer):
-    """Container for holding results of blind search."""
+class HFBSearchResult(HFBBeamRingMap, HFBHighResContainer):
+    """Container for holding results of matched filtering.
+
+    For each template width and every spectrum and frequency, it holds the
+    amplitude A of the template fit and ln Lambda, the log-likelihood ratio of
+    the fits with and without the template.
+    """
 
     _axes = ("width",)
 
@@ -652,6 +657,11 @@ class HFBSearchResult(HFBRingMapBase, HFBHighResContainer):
     }
 
     @property
+    def width(self):
+        """Standard deviations of the Gaussian templates, in freq channels."""
+        return self.index_map["width"]
+
+    @property
     def ln_lambda(self):
         """The log-likelihood-ratio dataset."""
         return self.datasets["ln_lambda"]
@@ -660,6 +670,23 @@ class HFBSearchResult(HFBRingMapBase, HFBHighResContainer):
     def amplitude(self):
         """The absorption-feature-amplitude dataset."""
         return self.datasets["amplitude"]
+
+    @property
+    def snr(self):
+        """S/N of the template fit: sign(A) sqrt(2 ln Lambda).
+
+        Negative for absorption (A < 0). Computed from `ln_lambda` and
+        `amplitude` each time it is called, with the same axes and the same MPI
+        distribution as them.
+        """
+        lnl = self.ln_lambda[:]
+        amp = self.amplitude[:]
+
+        # ln Lambda >= 0 in theory, but round-off can make it slightly negative
+        # (e.g. -1e-9), and the square root of a negative number is nan
+        lnl = np.maximum(lnl, 0.0)
+
+        return np.sign(amp) * np.sqrt(2.0 * lnl)
 
 
 class HFBRFIMask(TODContainer, FreqContainer):
