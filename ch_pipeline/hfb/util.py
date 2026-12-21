@@ -138,9 +138,6 @@ def interpolation_linear(x, y, w, xeval, mode="zero", xperiod=None):
     xperiod : float, optional
         The period of `x`, in case the "wrap" mode is used (otherwise ignored).
     """
-    # Invert weights to obtain variances
-    var = tools.invert_no_zero(w)
-
     if mode == "wrap":
         # Check if xperiod, needed in the "wrap" mode, was passed
         if not xperiod:
@@ -166,6 +163,10 @@ def interpolation_linear(x, y, w, xeval, mode="zero", xperiod=None):
             w = np.concatenate([w, w, w])
         else:
             mode = "zero"
+
+    # Invert weights to obtain variances (after any wrapping above, so that they
+    # match the extended arrays)
+    var = tools.invert_no_zero(w)
 
     # Find indices of x points left and right of xeval points
     index = np.searchsorted(x, xeval, side="left")

@@ -102,9 +102,13 @@ class Average(tasklib.base.ContainerTask):
         # For ringmaps and stacks, distribute over freq, so that the averaged
         # axis (csd or beam_ew) is complete on every rank, and the input and
         # output containers are distributed the same way
-        redistribute = self.axis in ("csd", "beam_ew")
-        if redistribute:
-            stream.redistribute("freq")
+        dist_axis = "csd" if self.axis == "freq" else "freq"
+        stream.redistribute(dist_axis)
+
+        # Distribute over an axis that is not averaged over, so that the averaged
+        # axis is complete on every rank. The output is distributed the same way.
+        dist_axis = "csd" if self.axis == "freq" else "freq"
+        stream.redistribute(dist_axis)
 
         # Find index of axis over which to average
         axis_index = stream._dataset_spec["hfb"]["axes"].index(self.axis)
@@ -154,8 +158,7 @@ class Average(tasklib.base.ContainerTask):
         out = out_cont_type(axes_from=stream, attrs_from=stream)
         if "nsample" in stream.datasets and "nsample" not in out.datasets:
             out.add_dataset("nsample")
-        if redistribute:
-            out.redistribute("freq")
+        out.redistribute(dist_axis)
 
         # Save data and weights to output container
         out.hfb[:] = avg_data
@@ -166,13 +169,6 @@ class Average(tasklib.base.ContainerTask):
 
         # Add index map of axis that was averaged over to attributes
         out.attrs[self.axis] = stream._data["index_map"][self.axis][:]
-
-        # For a stack of days, also record them as the LSDs of the average, so
-        # that HFBDopplerShift knows when the data were taken
-        if self.axis == "csd":
-            out.attrs["lsd"] = (
-                np.asarray(stream.index_map["csd"]).astype(float).tolist()
-            )
 
         return out
 
@@ -874,9 +870,9 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         out : same as stream
             Container with EW beams aligned in RA.
         """
-        # Redistribute non-stack ringmaps along freq, so that all beams are on each rank
-        if stream.__class__ is containers.HFBHighResRingMap:
-            stream.redistribute("freq")
+        # Distribute stacks over csd and ringmaps over freq, so that all beams and
+        # RAs are on each rank
+        stream.redistribute(["csd", "freq"])
 
         # Positions of the beam_ew, el and ra axes in the data and weight, which
         # are moved to the front (e.g. there can be a csd axis or not)
@@ -952,8 +948,7 @@ class AlignEWBeams(tasklib.base.ContainerTask):
         out = empty_like(stream)
         if "nsample" in stream.datasets and "nsample" not in out.datasets:
             out.add_dataset("nsample")
-        if stream.__class__ is containers.HFBHighResRingMap:
-            out.redistribute("freq")
+        out.redistribute(["csd", "freq"])
         out.hfb[:] = np.moveaxis(data_aligned, [0, 1, 2], iax_data)
         out.weight[:] = np.moveaxis(weight_aligned, [0, 1, 2], iax_weight)
         if "nsample" in stream.datasets:
