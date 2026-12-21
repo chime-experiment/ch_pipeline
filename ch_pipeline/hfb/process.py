@@ -805,11 +805,23 @@ class OnOffDifference(tasklib.base.ContainerTask):
             if dist.size == 0:
                 raise ValueError("No off-source samples: the window is empty.")
 
+            if self.wrap and full_circle:
+                # On a full ring, k and nra - k are the same samples: reduce the
+                # distances modulo the ring
+                dist = dist % nra
+                dist = np.unique(np.minimum(dist, nra - dist))
+                dist = dist[dist != 0]
+                if dist.size == 0:
+                    raise ValueError("No off-source samples: the window is empty.")
+
             # Kernel over the distances -K ... K: 1 at -k and +k for every k
             kmax = dist.max()
             kernel = np.zeros(2 * kmax + 1)
             kernel[kmax + dist] = 1.0
             kernel[kmax - dist] = 1.0
+            if self.wrap and full_circle and nra % 2 == 0 and kmax == nra // 2:
+                # Half a ring away, r + k and r - k are the same sample: count it once
+                kernel[kmax - dist.max()] = 0.0
 
             # Weighted mean of the off-source samples of every RA sample r,
             #   off[r] = sum_k kernel[k] w[r + k] d[r + k] / sum_k kernel[k] w[r + k]
