@@ -1,5 +1,9 @@
 """Supporting functions for the HFB tasks.
 
+Classes
+=======
+- :py:class:`MostAccurateCompositeBeamModel`
+
 Functions
 =========
 - :py:func:`ra_window_pixels`
@@ -8,6 +12,7 @@ Functions
 - :py:func:`ensure_list`
 """
 
+import cfbm
 import numpy as np
 from caput.astro.skyfield import unix_to_skyfield_time
 from ch_ephem.coord import bmxy_to_hadec
@@ -16,6 +21,18 @@ from draco.util import tools
 from skyfield.framelib import ecliptic_frame
 from skyfield.positionlib import Angle
 from skyfield.starlib import Star
+
+
+class MostAccurateCompositeBeamModel(
+    cfbm.composite._DataDrivenPrimaryMixin, cfbm.formed.FFTFormedActualBeamModel
+):
+    """Composite beam model: data-driven primary beam x FFT-formed beams.
+
+    The same model as `FutureMostAccurateCompositeBeamModel` in `beam_model`,
+    built from the parts in cfbm, the public CHIME/FRB beam model, as suggested
+    by its authors, until cfbm provides it. Unlike `cfbm.CompositeBeamModel`,
+    the formed beams have the analytic shape in NS as well as EW (not sinc^2).
+    """
 
 
 def ra_window_pixels(dec, freq, dra_deg, ra_step, beam_mdl, latitude, ns_grid=None):
@@ -36,7 +53,7 @@ def ra_window_pixels(dec, freq, dra_deg, ra_step, beam_mdl, latitude, ns_grid=No
         Desired RA half-width, in degrees, at the best-resolution declination.
     ra_step : float
         RA-axis pixel spacing, in degrees (e.g. 360 / 4280).
-    beam_mdl : beam_model.formed.FFTFormedActualBeamModel()
+    beam_mdl : MostAccurateCompositeBeamModel
         Beam model instance.
     latitude : float
         Latitude of the telescope, in degrees.

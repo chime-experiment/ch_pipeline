@@ -822,12 +822,12 @@ class AlignEWBeams(tasklib.base.ContainerTask):
 
     def setup(self):
         """Load offsets and reference angles from CHIME/FRB beam model."""
-        from beam_model.formed import FFTFormedActualBeamModel
+        import cfbm
 
         # Get the offsets in CHIME/FRB x coord (in deg) of the EW beams and the
         # reference zenith angles (CHIME/FRB y coord; in deg) of the NS beams
         # from the CHIME/FRB beam model
-        beam_mdl = FFTFormedActualBeamModel()
+        beam_mdl = cfbm.formed.FFTFormedActualBeamModel()
         self.ew_beam_offset_deg = beam_mdl.config["ew_spacing"]
         self.ns_reference_angles_deg = beam_mdl.reference_angles
 
