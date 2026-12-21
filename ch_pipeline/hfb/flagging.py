@@ -3,6 +3,7 @@
 Tasks
 =====
 - :py:class:`RadiometerRFIFlagging`
+- :py:class:`RollingMedianRFIFlagging`
 - :py:class:`DirectionalRFIFlagging`
 - :py:class:`RFIMaskRegridderNearest`
 - :py:class:`RFIMaskReduceBeamNS`
@@ -17,12 +18,13 @@ import beam_model.formed as fm
 import numpy as np
 from caput import config, mpiarray
 from caput.algorithms import invert_no_zero
+from caput.algorithms.median import moving_weighted_median
 from caput.pipeline import tasklib
 from draco.analysis.sidereal import _search_nearest
 from draco.core.containers import LocalizedRFIMask, RFIMask
 from scipy.spatial.distance import cdist
 
-from .containers import HFBDirectionalRFIMaskBitmap, HFBRFIMask
+from .containers import HFBDirectionalRFIMaskBitmap, HFBRFIMask, HFBRingMapRFIMaskStack
 
 
 class RadiometerRFIFlagging(tasklib.base.ContainerTask):
@@ -77,6 +79,116 @@ class RadiometerRFIFlagging(tasklib.base.ContainerTask):
         out.attrs["beam"] = stream._data["index_map"]["beam"][:]
 
         # Return output container
+        return out
+
+
+class RollingMedianRFIFlagging(tasklib.base.ContainerTask):
+    """Flag RFI from the deviation from a rolling median along CSD.
+
+    For every day i and every pixel (beam_ew, el, ra, freq), take the days j
+    with |csd_j - csd_i| <= window / 2, and only those with weight > 0.
+
+        med = median(hfb_j)
+        r_j = (hfb_j - med) * sqrt(w_j)
+        mad = median(|r_j|)
+        mask_i = |r_i| > threshold * mad
+
+    so the deviations are in units of each day's noise, and both positive and
+    negative deviations are flagged (a two-sided test).
+
+    A pixel with fewer than `min_days` valid days in its window is not
+    flagged (no estimate). Days with weight = 0 are not flagged either: the
+    mask holds only the new RFI flags.
+
+    Attributes
+    ----------
+    window : float
+        Full width of the window, in CSD. Default 30.
+    threshold : float
+        Flag deviations larger than this many MADs. Default 6.
+    min_days : int
+        Minimum number of valid days in the window. Default 7.
+    """
+
+    window = config.Property(proptype=float, default=30.0)
+    threshold = config.Property(proptype=float, default=6.0)
+    min_days = config.Property(proptype=int, default=7)
+
+    def process(self, stream):
+        """Make the RFI mask.
+
+        Parameters
+        ----------
+        stream : containers.HFBHighResRingMapStack
+            Stack with axes (csd, beam_ew, el, ra, freq).
+
+        Returns
+        -------
+        out : containers.HFBRingMapRFIMaskStack
+            Mask with the same axes. True means RFI.
+        """
+        stream.redistribute("freq")
+        out = HFBRingMapRFIMaskStack(axes_from=stream, attrs_from=stream)
+        out.redistribute("freq")
+
+        # Local data, weight and mask, all with the axes in the order of
+        # the data, but csd last
+        order = [a for a in stream.hfb.attrs["axis"] if a != "csd"] + ["csd"]
+        hfb, weight, mask = (
+            np.transpose(
+                getattr(x[:], "local_array", x[:]),
+                [list(x.attrs["axis"]).index(a) for a in order],
+            )
+            for x in (stream.hfb, stream.weight, out.mask)
+        )
+
+        # Position of each day of the stack on a grid of consecutive days
+        csd = np.asarray(stream.index_map["csd"]).astype(int)
+        igrid = csd - csd.min()
+        ngrid = igrid.max() + 1
+
+        # Window in days, and the first and last + 1 day of the window around
+        # each day of the grid (cut at the ends)
+        half = max(int(self.window // 2), 0)
+        size = (1, 2 * half + 1)
+        lo = np.clip(np.arange(ngrid) - half, 0, ngrid)
+        hi = np.clip(np.arange(ngrid) + half + 1, 0, ngrid)
+
+        # One block of (freq, csd) at a time, e.g. for each beam_ew, el and ra
+        for k in np.ndindex(hfb.shape[:-2]):
+            # Copy the block onto the grid of days. Missing days have no data.
+            w = np.zeros((hfb.shape[-2], ngrid))
+            w[:, igrid] = weight[k]
+            valid = w > 0
+            d = np.zeros_like(w)
+            d[:, igrid] = hfb[k]
+            d[~valid] = 0.0
+
+            # Rolling median, and deviations from it in units of the noise
+            med = moving_weighted_median(d, valid.astype(np.float64), size=size)
+            r = np.abs(d - med) * np.sqrt(w)
+            mad = moving_weighted_median(r, valid.astype(np.float64), size=size)
+
+            # Number of valid days in the window around each day
+            ncum = np.cumsum(valid, axis=-1)
+            ncum = np.concatenate([np.zeros_like(ncum[:, :1]), ncum], axis=-1)
+            nvalid = ncum[:, hi] - ncum[:, lo]
+
+            flags = (
+                valid
+                & (nvalid >= self.min_days)
+                & (mad > 0)
+                & (r > self.threshold * mad)
+            )
+            mask[k] = flags[:, igrid]
+
+        # Report the fraction of flagged samples on this rank
+        self.log.info(
+            f"Rolling median RFI mask: {mask.mean() * 100:.2f}% of samples flagged "
+            f"on this rank."
+        )
+
+        # Return the mask
         return out
 
 
