@@ -99,12 +99,6 @@ class Average(tasklib.base.ContainerTask):
                 f"Averaging {stream.__class__} over {self.axis} is not implemented."
             )
 
-        # For ringmaps and stacks, distribute over freq, so that the averaged
-        # axis (csd or beam_ew) is complete on every rank, and the input and
-        # output containers are distributed the same way
-        dist_axis = "csd" if self.axis == "freq" else "freq"
-        stream.redistribute(dist_axis)
-
         # Distribute over an axis that is not averaged over, so that the averaged
         # axis is complete on every rank. The output is distributed the same way.
         dist_axis = "csd" if self.axis == "freq" else "freq"
